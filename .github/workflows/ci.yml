@@ -1,0 +1,35 @@
+name: MoonBit CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install MoonBit
+        run: |
+          curl --fail --silent --show-error --location https://cli.moonbitlang.com/install/unix.sh --output "$RUNNER_TEMP/install-moonbit.sh"
+          bash "$RUNNER_TEMP/install-moonbit.sh"
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+      - name: Verify the compiler version and check the module
+        run: |
+          node scripts/check-version.mjs
+          moon check --target js --deny-warn
+      - name: Build the CLI
+        run: moon build --target js
+      - name: Run MoonBit unit tests
+        run: moon test --target js
+      - name: Run CLI examples and integration tests
+        run: node scripts/smoke.mjs
+      - name: Validate package contents
+        run: moon package --list
