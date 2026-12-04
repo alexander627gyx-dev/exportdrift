@@ -3,3 +3,4 @@
 /_bundle/
 *.tgz
 *.local.json
+credentials.json

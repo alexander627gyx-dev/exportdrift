@@ -2,23 +2,38 @@
 pub(all) struct Binding {
   name : String
   observed : String
-  index : Int
-} derive(Eq, Show, ToJson)
+  index : Int32
+} derive(Eq, Debug, ToJson)
+
+///|
+pub extend Binding with Eq::{equal, not_equal}
+
+///|
+pub extend Binding with @debug.Debug::{to_repr}
+
+///|
+pub extend Binding with ToJson::{to_json}
 
 ///|
 pub(all) struct Issue {
   code : String
   name : String
-  indices : Array[Int]
+  indices : Array[Int32]
   blocking : Bool
-} derive(Eq, Show, ToJson)
+} derive(ToJson)
+
+///|
+pub extend Issue with ToJson::{to_json}
 
 ///|
 pub(all) struct Report {
   compatible : Bool
   mapping : Array[Binding]
   issues : Array[Issue]
-} derive(Eq, Show, ToJson)
+} derive(ToJson)
+
+///|
+pub extend Report with ToJson::{to_json}
 
 ///|
 /// Compare header fields under the contract. Indices are zero-based.
@@ -27,13 +42,18 @@ pub fn check_header(
   contract : Contract,
   header : Array[String],
 ) -> Report raise ContractError {
-  let owners = index_contract(contract)
-  let seen : Map[String, Int] = {}
-  let matches : Array[Array[Int]] = contract.columns.map(fn(_) { [] })
+  let owners = contract.index_contract()
+  let seen : Map[String, Int32] = Map([])
+  let matches : Array[Array[Int32]] = contract.columns.map(fn(_) { [] })
   let issues : Array[Issue] = []
   for index, name in header {
     if name.trim().is_empty() {
-      issues.push({ code: "blank_header", name, indices: [index], blocking: true })
+      issues.push({
+        code: "blank_header",
+        name,
+        indices: [index],
+        blocking: true,
+      })
       continue
     }
     if seen.get(name) is Some(previous) {
@@ -72,7 +92,7 @@ pub fn check_header(
         }
       [observed_index] => {
         let observed = header[observed_index]
-        mapping.push({ name: column.name, observed, index: observed_index })
+        mapping.push({ name: column.name, observed, index: observed_index, })
         if observed != column.name {
           issues.push({
             code: "alias_used",
@@ -91,7 +111,7 @@ pub fn check_header(
         })
     }
   }
-  let reordered : Array[Int] = []
+  let reordered : Array[Int32] = []
   let mut highest = -1
   for binding in mapping {
     if binding.index < highest {
@@ -108,9 +128,5 @@ pub fn check_header(
       blocking: contract.enforce_order,
     })
   }
-  {
-    compatible: !issues.any(fn(issue) { issue.blocking }),
-    mapping,
-    issues,
-  }
+  { compatible: !issues.any(fn(issue) { issue.blocking }), mapping, issues, }
 }

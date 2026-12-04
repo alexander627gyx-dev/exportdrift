@@ -3,7 +3,13 @@ pub(all) enum Delimiter {
   Comma
   Semicolon
   Tab
-} derive(Eq, Show)
+} derive(Eq, Debug)
+
+///|
+pub extend Delimiter with Eq::{equal, not_equal}
+
+///|
+pub extend Delimiter with @debug.Debug::{to_repr}
 
 ///|
 pub fn Delimiter::character(self : Delimiter) -> Char {
@@ -17,12 +23,25 @@ pub fn Delimiter::character(self : Delimiter) -> Char {
 ///|
 pub suberror HeaderError {
   EmptyHeader
-  UnexpectedQuote(Int)
-  TextAfterQuote(Int)
+  UnexpectedQuote(Int32)
+  TextAfterQuote(Int32)
   UnclosedQuote
   IncompleteHeader
-  NulInHeader(Int)
-} derive(Eq, Show)
+  NulInHeader(Int32)
+}
+
+///|
+pub fn HeaderError::description(self : HeaderError) -> String {
+  match self {
+    EmptyHeader => "the CSV header is empty"
+    UnexpectedQuote(position) => "unexpected quote at position \{position}"
+    TextAfterQuote(position) =>
+      "unexpected text after a closing quote at position \{position}"
+    UnclosedQuote => "the CSV header has an unclosed quote"
+    IncompleteHeader => "the available prefix ends before the CSV header"
+    NulInHeader(position) => "NUL in the CSV header at position \{position}"
+  }
+}
 
 ///|
 priv enum FieldState {
@@ -35,13 +54,17 @@ priv enum FieldState {
 ///|
 priv struct HeaderRecord {
   fields : Array[String]
-  length : Int
+  length : Int32
 }
 
 ///|
-fn scan_header(input : String, delimiter : Delimiter, eof : Bool) -> HeaderRecord raise HeaderError {
+fn scan_header(
+  input : String,
+  delimiter : Delimiter,
+  eof : Bool,
+) -> HeaderRecord raise HeaderError {
   let fields : Array[String] = []
-  let mut field = StringBuilder::new()
+  let mut field = StringBuilder()
   let mut state = Start
   let mut length = 0
   let mut has_content = false
@@ -62,13 +85,13 @@ fn scan_header(input : String, delimiter : Delimiter, eof : Bool) -> HeaderRecor
       }
       guard has_content else { raise EmptyHeader }
       fields.push(field.to_string())
-      return { fields, length }
+      return { fields, length, }
     }
     has_content = true
     length += 1
     if ch == separator && !(state is Quoted) {
       fields.push(field.to_string())
-      field = StringBuilder::new()
+      field = StringBuilder()
       state = Start
       continue
     }
@@ -99,19 +122,26 @@ fn scan_header(input : String, delimiter : Delimiter, eof : Bool) -> HeaderRecor
     raise UnclosedQuote
   }
   fields.push(field.to_string())
-  { fields, length }
+  { fields, length, }
 }
 
 ///|
 /// Parse only the first logical record, including CSV quoting and an optional BOM.
 /// Column names retain their original case and whitespace.
-pub fn parse_header(input : String, delimiter : Delimiter) -> Array[String] raise HeaderError {
+pub fn parse_header(
+  input : String,
+  delimiter : Delimiter,
+) -> Array[String] raise HeaderError {
   scan_header(input, delimiter, true).fields
 }
 
 ///|
 /// Return the header's length in Unicode scalars, excluding the record terminator.
 /// Set eof=false for a bounded prefix that may have been cut off mid-record.
-pub fn header_length(input : String, delimiter : Delimiter, eof~ : Bool) -> Int raise HeaderError {
+pub fn header_length(
+  input : String,
+  delimiter : Delimiter,
+  eof~ : Bool,
+) -> Int32 raise HeaderError {
   scan_header(input, delimiter, eof).length
 }

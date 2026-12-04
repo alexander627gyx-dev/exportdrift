@@ -9,14 +9,20 @@ fn delimiter_named(name : String) -> @drift.Delimiter raise CliError {
 }
 
 ///|
-fn write_snapshot(path : String, delimiter : @drift.Delimiter) -> Int raise {
+fn write_snapshot(path : String, delimiter : @drift.Delimiter) -> Int32 raise {
   let header = read_header(path, delimiter)
-  println(@drift.snapshot_header(header, delimiter).to_json().stringify(indent=2))
+  println(
+    @drift.snapshot_header(header, delimiter).to_json().stringify(indent=2),
+  )
   0
 }
 
 ///|
-fn check_files(contract_path : String, path : String, as_json : Bool) -> Int raise {
+fn check_files(
+  contract_path : String,
+  path : String,
+  as_json : Bool,
+) -> Int32 raise {
   let contract = read_contract(contract_path)
   let header = read_header(path, contract.separator())
   let report = @drift.check_header(contract, header)
@@ -25,16 +31,26 @@ fn check_files(contract_path : String, path : String, as_json : Bool) -> Int rai
   } else {
     print_report(report)
   }
-  if report.compatible { 0 } else { 1 }
+  if report.compatible {
+    0
+  } else {
+    1
+  }
 }
 
 ///|
 fn print_report(report : @drift.Report) -> Unit {
-  println(if report.compatible { "Compatible header" } else { "Incompatible header" })
+  println(
+    if report.compatible {
+      "Compatible header"
+    } else {
+      "Incompatible header"
+    },
+  )
   for issue in report.issues {
     let level = if issue.blocking { "ERROR" } else { "INFO" }
-    let name = issue.name.to_json().stringify()
-    let columns = issue.indices.map(fn(i) { i + 1 }).to_json().stringify()
+    let name = Json(issue.name).stringify()
+    let columns = ToJson::to_json(issue.indices.map(fn(i) { i + 1 })).stringify()
     let detail = match issue.code {
       "blank_header" => "blank name at input columns \{columns}"
       "duplicate_header" => "repeated name \{name} at input columns \{columns}"
@@ -42,7 +58,8 @@ fn print_report(report : @drift.Report) -> Unit {
       "missing_required" => "missing required column \{name}"
       "alias_used" => "input column \{columns} binds to \{name} by an alias"
       "ambiguous_column" => "input columns \{columns} all claim \{name}"
-      "order_changed" => "input columns \{columns} violate canonical relative order"
+      "order_changed" =>
+        "input columns \{columns} violate canonical relative order"
       _ => "column \{name}, input positions \{columns}"
     }
     println("\{level} [\{issue.code}] \{detail}")
@@ -58,10 +75,11 @@ fn usage() -> Unit {
 }
 
 ///|
-fn run(args : Array[String]) -> Int raise {
+fn run(args : Array[String]) -> Int32 raise {
   match args[:] {
     ["snapshot", csv] => write_snapshot(csv, @drift.Comma)
-    ["snapshot", csv, delimiter] => write_snapshot(csv, delimiter_named(delimiter))
+    ["snapshot", csv, delimiter] =>
+      write_snapshot(csv, delimiter_named(delimiter))
     ["check", contract, csv] => check_files(contract, csv, false)
     ["check", contract, csv, "--json"] => check_files(contract, csv, true)
     ["--help"] | ["-h"] => {
@@ -81,7 +99,7 @@ fn main {
     let args : Array[String] = @json.from_json(@json.parse(node_args()))
     run(args)
   } catch {
-    CliError(message) => {
+    CliError(message) | @drift.InvalidContract(message) => {
       stderr(message)
       2
     }

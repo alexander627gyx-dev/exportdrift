@@ -10,9 +10,13 @@ test "snapshot creates a strict and round-trippable JSON contract" {
 
 ///|
 test "blank names and duplicate sample columns cannot form a contract" {
-  assert_true((try? snapshot_header([" "], Comma)) is Err(_))
-  assert_true((try? snapshot_header(["id", "id"], Comma)) is Err(_))
-  assert_true((try? snapshot_header([], Comma)) is Err(_))
+  assert_true(
+    (Ok(snapshot_header([" "], Comma)) catch { e => Err(e) }) is Err(_),
+  )
+  assert_true(
+    (Ok(snapshot_header(["id", "id"], Comma)) catch { e => Err(e) }) is Err(_),
+  )
+  assert_true((Ok(snapshot_header([], Comma)) catch { e => Err(e) }) is Err(_))
 }
 
 ///|
@@ -20,10 +24,17 @@ test "duplicate aliases and version mismatches are rejected" {
   let original = snapshot_header(["id", "amount"], Comma)
   let alias_collision = {
     ..original,
-    columns: [{ name: "id", aliases: ["amount"], required: true }, original.columns[1]],
+    columns: [
+      { name: "id", aliases: ["amount"], required: true, },
+      original.columns[1],
+    ],
   }
-  assert_true((try? alias_collision.validate()) is Err(_))
-  assert_true((try? { ..original, version: 2 }.validate()) is Err(_))
-  assert_true((try? { ..original, delimiter: "pipe" }.validate()) is Err(_))
-  assert_true((try? parse_contract("{\"version\":1}")) is Err(_))
+  let old_version = { ..original, version: 2, }
+  let bad_separator = { ..original, delimiter: "pipe", }
+  assert_true((Ok(alias_collision.validate()) catch { e => Err(e) }) is Err(_))
+  assert_true((Ok(old_version.validate()) catch { e => Err(e) }) is Err(_))
+  assert_true((Ok(bad_separator.validate()) catch { e => Err(e) }) is Err(_))
+  assert_true(
+    (Ok(parse_contract("{\"version\":1}")) catch { e => Err(e) }) is Err(_),
+  )
 }

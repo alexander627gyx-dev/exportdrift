@@ -8,7 +8,7 @@ priv struct IoResult {
 ///|
 suberror CliError {
   CliError(String)
-} derive(Show)
+}
 
 ///|
 extern "js" fn node_args() -> String =
@@ -19,13 +19,13 @@ extern "js" fn stderr(text : String) -> Unit =
   #| (text) => { process.stderr.write(text + "\n"); }
 
 ///|
-extern "js" fn exit_with(code : Int) -> Unit =
+extern "js" fn exit_with(code : Int32) -> Unit =
   #| (code) => { process.exitCode = code; }
 
 ///|
 // Latin-1 provides a reversible byte-to-character mapping for scanning a prefix.
 // UTF-8 validation is performed on the header itself, after finding its boundary.
-extern "js" fn node_read_prefix(path : String, limit : Int) -> String =
+extern "js" fn node_read_prefix(path : String, limit : Int32) -> String =
   #| (path, limit) => {
   #|   const fs = process.getBuiltinModule("node:fs");
   #|   try {
@@ -50,11 +50,11 @@ extern "js" fn node_read_prefix(path : String, limit : Int) -> String =
   #| }
 
 ///|
-extern "js" fn node_decode_utf8(text : String) -> String =
-  #| (text) => {
+extern "js" fn node_decode_utf8(text : String, preserve_bom : Bool) -> String =
+  #| (text, preserve_bom) => {
   #|   try {
   #|     return JSON.stringify({
-  #|       text: new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(text, "latin1")),
+  #|       text: new TextDecoder("utf-8", { fatal: true, ignoreBOM: preserve_bom }).decode(Buffer.from(text, "latin1")),
   #|       eof: true, error: ""
   #|     });
   #|   } catch {
@@ -72,22 +72,27 @@ fn unpack(data : String) -> IoResult raise {
 }
 
 ///|
-fn read_header(path : String, delimiter : @drift.Delimiter) -> Array[String] raise {
+fn read_header(
+  path : String,
+  delimiter : @drift.Delimiter,
+) -> Array[String] raise {
   let max_bytes = 65536
   let prefix = unpack(node_read_prefix(path, max_bytes))
   let bom = "\u{00ef}\u{00bb}\u{00bf}"
   let skipped = if prefix.text.has_prefix(bom) { 3 } else { 0 }
-  let raw = prefix.text[skipped:].to_string()
-  let length = try @drift.header_length(raw, delimiter, eof=prefix.eof) catch {
+  let raw = prefix.text[skipped:].to_owned()
+  let length = @drift.header_length(raw, delimiter, eof=prefix.eof) catch {
     @drift.IncompleteHeader => raise CliError("CSV header exceeds 65536 bytes")
-    error => raise error
+    error => raise CliError(error.description())
   }
   if length + skipped > max_bytes {
     raise CliError("CSV header exceeds 65536 bytes")
   }
-  let header = unpack(node_decode_utf8(raw[:length].to_string())).text
-  // A UTF-8 BOM was consumed from the raw prefix; EOF is the header boundary.
-  @drift.parse_header(header, delimiter)
+  let bytes = prefix.text[:length + skipped].to_owned()
+  let header = unpack(node_decode_utf8(bytes, true)).text
+  @drift.parse_header(header, delimiter) catch {
+    error => raise CliError(error.description())
+  }
 }
 
 ///|
@@ -96,5 +101,5 @@ fn read_contract(path : String) -> @drift.Contract raise {
   if !prefix.eof {
     raise CliError("contract exceeds 1 MiB")
   }
-  @drift.parse_contract(unpack(node_decode_utf8(prefix.text)).text)
+  @drift.parse_contract(unpack(node_decode_utf8(prefix.text, false)).text)
 }

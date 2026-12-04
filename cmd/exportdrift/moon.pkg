@@ -1,8 +1,8 @@
 import {
-  "local/exportdrift" @drift,
+  "alexander627gyx-dev/exportdrift" @drift,
   "moonbitlang/core/json",
 }
 
 supported_targets = "js"
 
-options("is-main": true)
+pkgtype(kind: "executable")
