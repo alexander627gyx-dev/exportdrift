@@ -1,9 +1,10 @@
 ///|
+#derive(FromJson)
 priv struct IoResult {
   text : String
   eof : Bool
   error : String
-} derive(FromJson)
+}
 
 ///|
 suberror CliError {

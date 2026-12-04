@@ -1,10 +1,11 @@
 ///|
 /// One canonical column, with explicitly permitted names used by exporters.
+#derive(Eq, Debug, ToJson, FromJson)
 pub(all) struct Column {
   name : String
   aliases : Array[String]
   required : Bool
-} derive(Eq, Debug, ToJson, FromJson)
+}
 
 ///|
 pub extend Column with Eq::{equal, not_equal}
@@ -20,13 +21,14 @@ pub extend Column with @json.FromJson::{from_json}
 
 ///|
 /// JSON schema version 1. Delimiters are "comma", "semicolon", and "tab".
+#derive(Eq, Debug, ToJson, FromJson)
 pub(all) struct Contract {
   version : Int32
   delimiter : String
   columns : Array[Column]
   allow_extra : Bool
   enforce_order : Bool
-} derive(Eq, Debug, ToJson, FromJson)
+}
 
 ///|
 pub extend Contract with Eq::{equal, not_equal}

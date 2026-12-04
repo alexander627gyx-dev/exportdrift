@@ -1,9 +1,10 @@
 ///|
+#derive(Eq, Debug)
 pub(all) enum Delimiter {
   Comma
   Semicolon
   Tab
-} derive(Eq, Debug)
+}
 
 ///|
 pub extend Delimiter with Eq::{equal, not_equal}

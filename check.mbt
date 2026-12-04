@@ -1,9 +1,10 @@
 ///|
+#derive(Eq, Debug, ToJson)
 pub(all) struct Binding {
   name : String
   observed : String
   index : Int32
-} derive(Eq, Debug, ToJson)
+}
 
 ///|
 pub extend Binding with Eq::{equal, not_equal}
@@ -15,22 +16,24 @@ pub extend Binding with @debug.Debug::{to_repr}
 pub extend Binding with ToJson::{to_json}
 
 ///|
+#derive(ToJson)
 pub(all) struct Issue {
   code : String
   name : String
   indices : Array[Int32]
   blocking : Bool
-} derive(ToJson)
+}
 
 ///|
 pub extend Issue with ToJson::{to_json}
 
 ///|
+#derive(ToJson)
 pub(all) struct Report {
   compatible : Bool
   mapping : Array[Binding]
   issues : Array[Issue]
-} derive(ToJson)
+}
 
 ///|
 pub extend Report with ToJson::{to_json}
