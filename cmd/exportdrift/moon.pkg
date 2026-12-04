@@ -1,0 +1,8 @@
+import {
+  "local/exportdrift" @drift,
+  "moonbitlang/core/json",
+}
+
+supported_targets = "js"
+
+options("is-main": true)
