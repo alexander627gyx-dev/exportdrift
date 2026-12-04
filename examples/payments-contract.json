@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "delimiter": "comma",
+  "columns": [
+    { "name": "transaction_id", "aliases": ["交易编号", "Payment ID"], "required": true },
+    { "name": "amount", "aliases": ["金额", "Amount, CNY"], "required": true },
+    { "name": "settled_at", "aliases": ["入账日期"], "required": true },
+    { "name": "note", "aliases": ["备注"], "required": false }
+  ],
+  "allow_extra": true,
+  "enforce_order": false
+}
