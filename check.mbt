@@ -91,6 +91,23 @@ pub fn check_header(
         })
     }
   }
+  let reordered : Array[Int] = []
+  let mut highest = -1
+  for binding in mapping {
+    if binding.index < highest {
+      reordered.push(binding.index)
+    } else {
+      highest = binding.index
+    }
+  }
+  if !reordered.is_empty() {
+    issues.push({
+      code: "order_changed",
+      name: "",
+      indices: reordered,
+      blocking: contract.enforce_order,
+    })
+  }
   {
     compatible: !issues.any(fn(issue) { issue.blocking }),
     mapping,

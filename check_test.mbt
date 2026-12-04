@@ -55,3 +55,27 @@ test "a duplicate canonical name does not produce a trusted binding" {
     "duplicate_header", "ambiguous_column",
   ])
 }
+
+///|
+test "relative order is checked after alias matching and optional omissions" {
+  let contract = import_contract()
+  let unordered = ["Total", "Record ID", "vendor"]
+  let relaxed = check_header(contract, unordered)
+  assert_true(relaxed.compatible)
+  assert_eq(relaxed.issues[3].code, "order_changed")
+  assert_eq(relaxed.issues[3].indices, [0])
+
+  let strict = check_header({ ..contract, enforce_order: true }, unordered)
+  assert_false(strict.compatible)
+  assert_eq(strict.mapping.map(fn(binding) { binding.index }), [1, 0])
+}
+
+///|
+test "extra columns may appear between ordered fields only under an open contract" {
+  let contract = { ..import_contract(), enforce_order: true }
+  let header = ["id", "currency", "amount"]
+  assert_true(check_header(contract, header).compatible)
+  let report = check_header({ ..contract, allow_extra: false }, header)
+  assert_false(report.compatible)
+  assert_eq(report.issues.map(fn(issue) { issue.code }), ["extra_column"])
+}
