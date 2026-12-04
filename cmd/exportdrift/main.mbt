@@ -16,9 +16,45 @@ fn write_snapshot(path : String, delimiter : @drift.Delimiter) -> Int raise {
 }
 
 ///|
+fn check_files(contract_path : String, path : String, as_json : Bool) -> Int raise {
+  let contract = read_contract(contract_path)
+  let header = read_header(path, contract.separator())
+  let report = @drift.check_header(contract, header)
+  if as_json {
+    println(report.to_json().stringify(indent=2))
+  } else {
+    print_report(report)
+  }
+  if report.compatible { 0 } else { 1 }
+}
+
+///|
+fn print_report(report : @drift.Report) -> Unit {
+  println(if report.compatible { "Compatible header" } else { "Incompatible header" })
+  for issue in report.issues {
+    let level = if issue.blocking { "ERROR" } else { "INFO" }
+    let name = issue.name.to_json().stringify()
+    let columns = issue.indices.map(fn(i) { i + 1 }).to_json().stringify()
+    let detail = match issue.code {
+      "blank_header" => "blank name at input columns \{columns}"
+      "duplicate_header" => "repeated name \{name} at input columns \{columns}"
+      "extra_column" => "unexpected name \{name} at input column \{columns}"
+      "missing_required" => "missing required column \{name}"
+      "alias_used" => "input column \{columns} binds to \{name} by an alias"
+      "ambiguous_column" => "input columns \{columns} all claim \{name}"
+      "order_changed" => "input columns \{columns} violate canonical relative order"
+      _ => "column \{name}, input positions \{columns}"
+    }
+    println("\{level} [\{issue.code}] \{detail}")
+  }
+}
+
+///|
 fn usage() -> Unit {
   println("Usage:")
   println("  exportdrift snapshot <csv> [comma|semicolon|tab]")
+  println("  exportdrift check <contract.json> <csv> [--json]")
+  println("Check exit codes: 0 compatible; 1 drift; 2 invalid input or usage.")
 }
 
 ///|
@@ -26,6 +62,8 @@ fn run(args : Array[String]) -> Int raise {
   match args[:] {
     ["snapshot", csv] => write_snapshot(csv, @drift.Comma)
     ["snapshot", csv, delimiter] => write_snapshot(csv, delimiter_named(delimiter))
+    ["check", contract, csv] => check_files(contract, csv, false)
+    ["check", contract, csv, "--json"] => check_files(contract, csv, true)
     ["--help"] | ["-h"] => {
       usage()
       0
