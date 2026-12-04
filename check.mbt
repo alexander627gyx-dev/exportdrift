@@ -1,0 +1,99 @@
+///|
+pub(all) struct Binding {
+  name : String
+  observed : String
+  index : Int
+} derive(Eq, Show, ToJson)
+
+///|
+pub(all) struct Issue {
+  code : String
+  name : String
+  indices : Array[Int]
+  blocking : Bool
+} derive(Eq, Show, ToJson)
+
+///|
+pub(all) struct Report {
+  compatible : Bool
+  mapping : Array[Binding]
+  issues : Array[Issue]
+} derive(Eq, Show, ToJson)
+
+///|
+/// Compare header fields under the contract. Indices are zero-based.
+/// Mapping is ordered by canonical schema position and lists only unique matches.
+pub fn check_header(
+  contract : Contract,
+  header : Array[String],
+) -> Report raise ContractError {
+  let owners = index_contract(contract)
+  let seen : Map[String, Int] = {}
+  let matches : Array[Array[Int]] = contract.columns.map(fn(_) { [] })
+  let issues : Array[Issue] = []
+  for index, name in header {
+    if name.trim().is_empty() {
+      issues.push({ code: "blank_header", name, indices: [index], blocking: true })
+      continue
+    }
+    if seen.get(name) is Some(previous) {
+      issues.push({
+        code: "duplicate_header",
+        name,
+        indices: [previous, index],
+        blocking: true,
+      })
+    } else {
+      seen[name] = index
+    }
+    match owners.get(name) {
+      Some(owner) => matches[owner].push(index)
+      None =>
+        issues.push({
+          code: "extra_column",
+          name,
+          indices: [index],
+          blocking: !contract.allow_extra,
+        })
+    }
+  }
+  let mapping : Array[Binding] = []
+  for index, column in contract.columns {
+    let positions = matches[index]
+    match positions[:] {
+      [] =>
+        if column.required {
+          issues.push({
+            code: "missing_required",
+            name: column.name,
+            indices: [],
+            blocking: true,
+          })
+        }
+      [observed_index] => {
+        let observed = header[observed_index]
+        mapping.push({ name: column.name, observed, index: observed_index })
+        if observed != column.name {
+          issues.push({
+            code: "alias_used",
+            name: column.name,
+            indices: [observed_index],
+            blocking: false,
+          })
+        }
+      }
+      _ =>
+        issues.push({
+          code: "ambiguous_column",
+          name: column.name,
+          indices: positions,
+          blocking: true,
+        })
+    }
+  }
+  {
+    compatible: !issues.any(fn(issue) { issue.blocking }),
+    mapping,
+    issues,
+  }
+}
