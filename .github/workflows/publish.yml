@@ -1,0 +1,51 @@
+name: Publish ExportDrift to Mooncakes
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mooncakes-publication
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install the official MoonBit toolchain
+        run: |
+          curl --fail --silent --show-error --location https://cli.moonbitlang.com/install/unix.sh --output "$RUNNER_TEMP/install-moonbit.sh"
+          bash "$RUNNER_TEMP/install-moonbit.sh"
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+      - name: Verify the exact revision before publishing
+        run: |
+          node scripts/check-version.mjs
+          moon check --target js --deny-warn
+          moon build --target js
+          moon test --target js
+          node scripts/smoke.mjs
+          moon package --list
+      - name: Publish the version in moon.mod to Mooncakes
+        env:
+          MOONCAKES_RELEASE_TOKEN: ${{ secrets.MOONCAKES_RELEASE_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$MOONCAKES_RELEASE_TOKEN" ]]; then
+            echo 'Configure the MOONCAKES_RELEASE_TOKEN repository secret.'
+            exit 1
+          fi
+          umask 077
+          credentials="$HOME/.moon/credentials.json"
+          trap 'rm -f -- "$credentials"' EXIT
+          node -e 'require("node:fs").writeFileSync(process.argv[1], JSON.stringify({token: process.env.MOONCAKES_RELEASE_TOKEN, username: "alexander627gyx-dev", registry_api: "https://mooncakes.io"}), {mode: 0o600, flag: "wx"})' "$credentials"
+          unset MOONCAKES_RELEASE_TOKEN
+          moon publish --frozen
