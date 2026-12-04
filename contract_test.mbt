@@ -1,7 +1,7 @@
 ///|
 test "snapshot creates a strict and round-trippable JSON contract" {
-  let original = snapshot_header(["记录", "amount"], Semicolon)
-  let restored = parse_contract(original.to_json().stringify())
+  let original = @exportdrift.snapshot_header(["记录", "amount"], Semicolon)
+  let restored = @exportdrift.parse_contract(original.to_json().stringify())
   assert_eq(restored, original)
   assert_true(restored.enforce_order)
   assert_false(restored.allow_extra)
@@ -11,17 +11,24 @@ test "snapshot creates a strict and round-trippable JSON contract" {
 ///|
 test "blank names and duplicate sample columns cannot form a contract" {
   assert_true(
-    (Ok(snapshot_header([" "], Comma)) catch { e => Err(e) }) is Err(_),
+    (Ok(@exportdrift.snapshot_header([" "], Comma)) catch { e => Err(e) })
+    is Err(_),
   )
   assert_true(
-    (Ok(snapshot_header(["id", "id"], Comma)) catch { e => Err(e) }) is Err(_),
+    (Ok(@exportdrift.snapshot_header(["id", "id"], Comma)) catch {
+      e => Err(e)
+    })
+    is Err(_),
   )
-  assert_true((Ok(snapshot_header([], Comma)) catch { e => Err(e) }) is Err(_))
+  assert_true(
+    (Ok(@exportdrift.snapshot_header([], Comma)) catch { e => Err(e) })
+    is Err(_),
+  )
 }
 
 ///|
 test "duplicate aliases and version mismatches are rejected" {
-  let original = snapshot_header(["id", "amount"], Comma)
+  let original = @exportdrift.snapshot_header(["id", "amount"], Comma)
   let alias_collision = {
     ..original,
     columns: [
@@ -35,6 +42,7 @@ test "duplicate aliases and version mismatches are rejected" {
   assert_true((Ok(old_version.validate()) catch { e => Err(e) }) is Err(_))
   assert_true((Ok(bad_separator.validate()) catch { e => Err(e) }) is Err(_))
   assert_true(
-    (Ok(parse_contract("{\"version\":1}")) catch { e => Err(e) }) is Err(_),
+    (Ok(@exportdrift.parse_contract("{\"version\":1}")) catch { e => Err(e) })
+    is Err(_),
   )
 }

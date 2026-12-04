@@ -1,5 +1,5 @@
 ///|
-fn import_contract() -> Contract {
+fn import_contract() -> @exportdrift.Contract {
   {
     version: 1,
     delimiter: "comma",
@@ -15,7 +15,7 @@ fn import_contract() -> Contract {
 
 ///|
 test "allowed aliases bind to canonical columns; optional fields may be absent" {
-  let report = check_header(import_contract(), [
+  let report = @exportdrift.check_header(import_contract(), [
     "记录编号", "Total", "Currency",
   ])
   assert_true(report.compatible)
@@ -30,7 +30,7 @@ test "allowed aliases bind to canonical columns; optional fields may be absent" 
 
 ///|
 test "required columns missing and aliases competing are reported together" {
-  let report = check_header(import_contract(), ["id", "Record ID"])
+  let report = @exportdrift.check_header(import_contract(), ["id", "Record ID"])
   assert_false(report.compatible)
   assert_true(report.mapping.is_empty())
   assert_eq(report.issues.map(fn(issue) { issue.code }), [
@@ -41,7 +41,9 @@ test "required columns missing and aliases competing are reported together" {
 
 ///|
 test "duplicate and blank columns fail even if extras are allowed" {
-  let report = check_header(import_contract(), ["id", "amount", " ", "X", "X"])
+  let report = @exportdrift.check_header(import_contract(), [
+    "id", "amount", " ", "X", "X",
+  ])
   assert_false(report.compatible)
   assert_eq(report.issues.map(fn(issue) { issue.code }), [
     "blank_header", "extra_column", "duplicate_header", "extra_column",
@@ -50,7 +52,9 @@ test "duplicate and blank columns fail even if extras are allowed" {
 
 ///|
 test "a duplicate canonical name does not produce a trusted binding" {
-  let report = check_header(import_contract(), ["id", "amount", "id"])
+  let report = @exportdrift.check_header(import_contract(), [
+    "id", "amount", "id",
+  ])
   assert_false(report.compatible)
   assert_eq(report.mapping.map(fn(binding) { binding.name }), ["amount"])
   assert_eq(report.issues.map(fn(issue) { issue.code }), [
@@ -62,12 +66,15 @@ test "a duplicate canonical name does not produce a trusted binding" {
 test "relative order is checked after alias matching and optional omissions" {
   let contract = import_contract()
   let unordered = ["Total", "Record ID", "vendor"]
-  let relaxed = check_header(contract, unordered)
+  let relaxed = @exportdrift.check_header(contract, unordered)
   assert_true(relaxed.compatible)
   assert_eq(relaxed.issues[3].code, "order_changed")
   assert_eq(relaxed.issues[3].indices, [0])
 
-  let strict = check_header({ ..contract, enforce_order: true, }, unordered)
+  let strict = @exportdrift.check_header(
+    { ..contract, enforce_order: true, },
+    unordered,
+  )
   assert_false(strict.compatible)
   assert_eq(strict.mapping.map(fn(binding) { binding.index }), [1, 0])
 }
@@ -76,8 +83,11 @@ test "relative order is checked after alias matching and optional omissions" {
 test "extra columns may appear between ordered fields only under an open contract" {
   let contract = { ..import_contract(), enforce_order: true, }
   let header = ["id", "currency", "amount"]
-  assert_true(check_header(contract, header).compatible)
-  let report = check_header({ ..contract, allow_extra: false, }, header)
+  assert_true(@exportdrift.check_header(contract, header).compatible)
+  let report = @exportdrift.check_header(
+    { ..contract, allow_extra: false, },
+    header,
+  )
   assert_false(report.compatible)
   assert_eq(report.issues.map(fn(issue) { issue.code }), ["extra_column"])
 }
