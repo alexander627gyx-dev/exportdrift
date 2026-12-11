@@ -51,6 +51,27 @@ test "duplicate and blank columns fail even if extras are allowed" {
 }
 
 ///|
+test "empty headers fail even when every declared column is optional" {
+  let contract = {
+    ..import_contract(),
+    columns: [{ name: "note", aliases: [], required: false, }],
+  }
+  let report = @exportdrift.check_header(contract, [])
+  assert_false(report.compatible)
+  assert_eq(report.issues.map(fn(issue) { issue.code }), ["empty_header"])
+}
+
+///|
+test "direct library calls reject NUL in an extra header column" {
+  let report = @exportdrift.check_header(import_contract(), [
+    "id", "amount", "memo\u{0000}",
+  ])
+  assert_false(report.compatible)
+  assert_eq(report.issues.map(fn(issue) { issue.code }), ["nul_header"])
+  assert_eq(report.issues[0].indices, [2])
+}
+
+///|
 test "a duplicate canonical name does not produce a trusted binding" {
   let report = @exportdrift.check_header(import_contract(), [
     "id", "amount", "id",

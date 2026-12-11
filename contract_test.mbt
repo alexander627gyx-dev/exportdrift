@@ -9,6 +9,27 @@ test "snapshot creates a strict and round-trippable JSON contract" {
 }
 
 ///|
+test "version 1 accepts equivalent JSON numbers without accepting rounding" {
+  let input = fn(version : String) {
+    "{\"version\":\{version},\"delimiter\":\"comma\",\"columns\":[{\"name\":\"id\",\"aliases\":[],\"required\":true}],\"allow_extra\":false,\"enforce_order\":true}"
+  }
+  for version in ["1", "1.00", "10e-1", "0.01E+2"] {
+    assert_eq(@exportdrift.parse_contract(input(version)).version, 1)
+  }
+  for version in ["1.0000000000000001", "0.99999999999999999"] {
+    let rejected = try {
+      ignore(@exportdrift.parse_contract(input(version)))
+      false
+    } catch {
+      @exportdrift.InvalidContract(message) =>
+        message == "only contract version 1 is supported"
+      error => raise error
+    }
+    assert_true(rejected)
+  }
+}
+
+///|
 test "blank names and duplicate sample columns cannot form a contract" {
   assert_true(
     (Ok(@exportdrift.snapshot_header([" "], Comma)) catch { e => Err(e) })

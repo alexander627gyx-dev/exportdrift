@@ -1,6 +1,6 @@
 name = "alexander627gyx-dev/exportdrift"
 
-version = "0.1.0"
+version = "0.1.1"
 
 readme = "README.md"
 
@@ -10,6 +10,6 @@ license = "MIT"
 
 keywords = [ "csv", "data-quality", "schema", "etl" ]
 
-description = "Check recurring CSV exports against a versioned header contract."
+description = "Validate recurring CSV exports and map their headers to canonical columns before import."
 
 preferred_target = "js"

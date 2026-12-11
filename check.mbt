@@ -49,10 +49,22 @@ pub fn check_header(
   let seen : Map[String, Int32] = Map([])
   let matches : Array[Array[Int32]] = contract.columns.map(fn(_) { [] })
   let issues : Array[Issue] = []
+  if header.is_empty() {
+    issues.push({ code: "empty_header", name: "", indices: [], blocking: true, })
+  }
   for index, name in header {
     if name.trim().is_empty() {
       issues.push({
         code: "blank_header",
+        name,
+        indices: [index],
+        blocking: true,
+      })
+      continue
+    }
+    if name.contains("\u{0000}") {
+      issues.push({
+        code: "nul_header",
         name,
         indices: [index],
         blocking: true,

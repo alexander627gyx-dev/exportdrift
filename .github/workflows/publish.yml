@@ -15,25 +15,13 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: '22'
-      - name: Install the official MoonBit toolchain
-        run: |
-          curl --fail --silent --show-error --location https://cli.moonbitlang.com/install/unix.sh --output "$RUNNER_TEMP/install-moonbit.sh"
-          bash "$RUNNER_TEMP/install-moonbit.sh"
-          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
-      - name: Verify the exact revision before publishing
-        run: |
-          node scripts/check-version.mjs
-          moon check --target js --deny-warn
-          moon build --target js
-          moon test --target js
-          node scripts/smoke.mjs
-          moon package --list
+      - uses: ./.github/actions/verify
       - name: Publish the version in moon.mod to Mooncakes
         env:
           MOONCAKES_RELEASE_TOKEN: ${{ secrets.MOONCAKES_RELEASE_TOKEN }}

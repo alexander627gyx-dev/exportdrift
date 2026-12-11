@@ -53,19 +53,13 @@ priv enum FieldState {
 }
 
 ///|
-priv struct HeaderRecord {
-  fields : Array[String]
-  length : Int32
-}
-
-///|
 fn scan_header(
   input : String,
   delimiter : Delimiter,
   eof : Bool,
-) -> HeaderRecord raise HeaderError {
-  let fields : Array[String] = []
-  let mut field = StringBuilder()
+  write_char : (Char) -> Unit,
+  finish_field : () -> Unit,
+) -> Int32 raise HeaderError {
   let mut state = Start
   let mut length = 0
   let mut has_content = false
@@ -80,19 +74,18 @@ fn scan_header(
     }
     if ch == '\r' || ch == '\n' {
       if state is Quoted {
-        field.write_char(ch)
+        write_char(ch)
         length += 1
         continue
       }
       guard has_content else { raise EmptyHeader }
-      fields.push(field.to_string())
-      return { fields, length, }
+      finish_field()
+      return length
     }
     has_content = true
     length += 1
     if ch == separator && !(state is Quoted) {
-      fields.push(field.to_string())
-      field = StringBuilder()
+      finish_field()
       state = Start
       continue
     }
@@ -102,16 +95,16 @@ fn scan_header(
         if ch == '"' {
           raise UnexpectedQuote(length)
         }
-        field.write_char(ch)
+        write_char(ch)
         Unquoted
       }
       Quoted if ch == '"' => AfterQuote
       Quoted => {
-        field.write_char(ch)
+        write_char(ch)
         Quoted
       }
       AfterQuote if ch == '"' => {
-        field.write_char(ch)
+        write_char(ch)
         Quoted
       }
       AfterQuote => raise TextAfterQuote(length)
@@ -122,8 +115,8 @@ fn scan_header(
   if state is Quoted {
     raise UnclosedQuote
   }
-  fields.push(field.to_string())
-  { fields, length, }
+  finish_field()
+  length
 }
 
 ///|
@@ -133,7 +126,15 @@ pub fn parse_header(
   input : String,
   delimiter : Delimiter,
 ) -> Array[String] raise HeaderError {
-  scan_header(input, delimiter, true).fields
+  let fields : Array[String] = []
+  let mut field = StringBuilder()
+  ignore(
+    scan_header(input, delimiter, true, ch => field.write_char(ch), () => {
+      fields.push(field.to_string())
+      field = StringBuilder()
+    }),
+  )
+  fields
 }
 
 ///|
@@ -144,5 +145,5 @@ pub fn header_length(
   delimiter : Delimiter,
   eof~ : Bool,
 ) -> Int32 raise HeaderError {
-  scan_header(input, delimiter, eof).length
+  scan_header(input, delimiter, eof, _ => (), () => ())
 }

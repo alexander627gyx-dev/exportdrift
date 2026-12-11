@@ -15,6 +15,7 @@ function run(...args) {
   const child = spawnSync(command, [...prefix, ...args], {
     cwd: root,
     encoding: 'utf8',
+    maxBuffer: 4 * 1024 * 1024,
     timeout: 120000,
   });
   if (child.error) throw child.error;
@@ -59,6 +60,16 @@ const missing = run('snapshot', 'examples/does-not-exist.csv');
 assert.equal(missing.status, 2, missing.stderr);
 assert.match(missing.stderr, /ENOENT|no such file/i);
 
+const badUsage = run('check', '--json');
+assert.equal(badUsage.status, 2);
+assert.equal(badUsage.stdout, '');
+assert.match(badUsage.stderr, /Invalid arguments\.[\s\S]*Usage:/);
+
+const help = run('--help');
+assert.equal(help.status, 0, help.stderr);
+assert.match(help.stdout, /Usage:/);
+assert.equal(help.stderr, '');
+
 const dir = mkdtempSync(join(tmpdir(), 'exportdrift-smoke-'));
 const fixtures = [];
 function fixture(name, data) {
@@ -69,6 +80,17 @@ function fixture(name, data) {
 }
 
 try {
+  const wideColumns = Array.from({ length: 16000 }, (_, i) => i.toString(36).padStart(3, '0'));
+  const wideCsv = fixture('wide.csv', `${wideColumns.join(',')}\n`);
+  const wideSnapshot = run('snapshot', wideCsv);
+  assert.equal(wideSnapshot.status, 0, wideSnapshot.stderr);
+  const wideContract = fixture('wide.json', wideSnapshot.stdout);
+  const wideCheck = run('check', wideContract, wideCsv, '--json');
+  assert.equal(wideCheck.status, 0, wideCheck.stderr);
+  const wideReport = JSON.parse(wideCheck.stdout);
+  assert.equal(wideReport.mapping.length, wideColumns.length);
+  assert.deepEqual(wideReport.issues, []);
+
   const partial = fixture('partial.csv', '"' + 'x'.repeat(65536));
   const overLimit = run('snapshot', partial);
   assert.equal(overLimit.status, 2);
@@ -77,7 +99,70 @@ try {
   const malformed = fixture('malformed.csv', Buffer.from([0xff, 0x0a]));
   const invalidHeader = run('snapshot', malformed);
   assert.equal(invalidHeader.status, 2);
-  assert.match(invalidHeader.stderr, /invalid UTF-8/);
+  assert.match(invalidHeader.stderr, /^CSV .+malformed\.csv": invalid UTF-8/);
+
+  const badColumns = [
+    ['quote', '交易🧾"编号\n', /unexpected quote at position 4/],
+    ['after-quote', '\uFEFF"金额"元\n', /unexpected text after a closing quote at position 5/],
+    ['nul', '中🧾\0文\n', /NUL in the CSV header at position 3/],
+    ['blank', 'id,,amount\n', /column names and aliases must not be blank/],
+  ];
+  for (const [name, csv, message] of badColumns) {
+    const invalid = run('snapshot', fixture(name + '.csv', csv));
+    assert.equal(invalid.status, 2, invalid.stderr);
+    assert.equal(invalid.stdout, '');
+    assert.ok(invalid.stderr.startsWith('CSV '));
+    assert.ok(invalid.stderr.includes(name + '.csv":'));
+    assert.match(invalid.stderr, message);
+  }
+
+  const fullHeader = '\uFEFF' + 'x'.repeat(65529) + '🧾';
+  assert.equal(Buffer.byteLength(fullHeader), 65536);
+  const headerAtLimit = run('snapshot', fixture('header-limit.csv', fullHeader + '\r\n'));
+  assert.equal(headerAtLimit.status, 0, headerAtLimit.stderr);
+  assert.equal(JSON.parse(headerAtLimit.stdout).columns[0].name, fullHeader.slice(1));
+  const headerOverLimit = run('snapshot', fixture('header-over-limit.csv', fullHeader + 'x\n'));
+  assert.equal(headerOverLimit.status, 2, headerOverLimit.stderr);
+  assert.match(headerOverLimit.stderr, /exceeds 65536 bytes/);
+
+  const invalidContractPath = fixture('invalid.json', JSON.stringify({ ...contract, version: 2 }));
+  const invalidContract = run('check', invalidContractPath, wideCsv, '--json');
+  assert.equal(invalidContract.status, 2);
+  assert.equal(invalidContract.stdout, '');
+  assert.match(invalidContract.stderr, /^Contract .+invalid\.json": only contract version 1 is supported/);
+
+  const utf8Contract = '\uFEFF' + JSON.stringify({ ...contract, description: '月度对账🧾' });
+  const fullContract = Buffer.alloc(4 * 1024 * 1024, ' ');
+  fullContract.write(utf8Contract);
+  const contractAtLimit = run(
+    'check', fixture('contract-limit.json', fullContract), 'examples/payments-baseline.csv',
+  );
+  assert.equal(contractAtLimit.status, 0, contractAtLimit.stderr);
+  const contractOverLimit = run(
+    'check',
+    fixture('contract-over-limit.json', Buffer.concat([fullContract, Buffer.from(' ')])),
+    'examples/payments-baseline.csv',
+  );
+  assert.equal(contractOverLimit.status, 2, contractOverLimit.stderr);
+  assert.match(contractOverLimit.stderr, /contract exceeds 4 MiB/);
+  const malformedContract = run(
+    'check', fixture('malformed-contract.json', Buffer.from([0xff])), 'examples/payments-baseline.csv',
+  );
+  assert.equal(malformedContract.status, 2, malformedContract.stderr);
+  assert.match(malformedContract.stderr, /^Contract .+malformed-contract\.json": invalid UTF-8/);
+
+  const contractJson = JSON.stringify(contract);
+  for (const [name, contents, message] of [
+    ['fractional-version', contractJson.replace('"version":1', '"version":1.5'), /expected integer/i],
+    ['duplicate-version', contractJson.replace('"version":1', '"version":2,"version":1'), /duplicate key "version"/i],
+    ['duplicate-required', contractJson.replace('"required":true', '"required":false,"required":true'), /duplicate key "required"/i],
+  ]) {
+    const contractFile = fixture(`${name}.json`, contents);
+    const invalid = run('check', contractFile, 'examples/payments-baseline.csv', '--json');
+    assert.equal(invalid.status, 2, invalid.stderr);
+    assert.equal(invalid.stdout, '');
+    assert.match(invalid.stderr, message);
+  }
 
   const unparsed = fixture('unparsed.csv', Buffer.concat([
     Buffer.from('\uFEFF"id";"备注\r\n跨行"\r\n'),

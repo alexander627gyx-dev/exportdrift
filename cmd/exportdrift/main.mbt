@@ -11,9 +11,11 @@ fn delimiter_named(name : String) -> @drift.Delimiter raise CliError {
 ///|
 fn write_snapshot(path : String, delimiter : @drift.Delimiter) -> Int32 raise {
   let header = read_header(path, delimiter)
-  println(
-    @drift.snapshot_header(header, delimiter).to_json().stringify(indent=2),
-  )
+  let contract = @drift.snapshot_header(header, delimiter) catch {
+    @drift.InvalidContract(message) =>
+      raise CliError("CSV \{Json(path).stringify()}: \{message}")
+  }
+  println(contract.to_json().stringify(indent=2))
   0
 }
 
@@ -52,7 +54,9 @@ fn print_report(report : @drift.Report) -> Unit {
     let name = Json(issue.name).stringify()
     let columns = ToJson::to_json(issue.indices.map(fn(i) { i + 1 })).stringify()
     let detail = match issue.code {
+      "empty_header" => "the header does not contain any columns"
       "blank_header" => "blank name at input columns \{columns}"
+      "nul_header" => "NUL in the name at input column \{columns}"
       "duplicate_header" => "repeated name \{name} at input columns \{columns}"
       "extra_column" => "unexpected name \{name} at input column \{columns}"
       "missing_required" => "missing required column \{name}"
@@ -67,11 +71,13 @@ fn print_report(report : @drift.Report) -> Unit {
 }
 
 ///|
-fn usage() -> Unit {
-  println("Usage:")
-  println("  exportdrift snapshot <csv> [comma|semicolon|tab]")
-  println("  exportdrift check <contract.json> <csv> [--json]")
-  println("Check exit codes: 0 compatible; 1 drift; 2 invalid input or usage.")
+fn usage() -> String {
+  (
+    #|Usage:
+    #|  exportdrift snapshot <csv> [comma|semicolon|tab]
+    #|  exportdrift check <contract.json> <csv> [--json]
+    #|Check exit codes: 0 compatible; 1 drift; 2 invalid input or usage.
+  )
 }
 
 ///|
@@ -83,11 +89,11 @@ fn run(args : Array[String]) -> Int32 raise {
     ["check", contract, csv] => check_files(contract, csv, false)
     ["check", contract, csv, "--json"] => check_files(contract, csv, true)
     ["--help"] | ["-h"] => {
-      usage()
+      println(usage())
       0
     }
     _ => {
-      usage()
+      stderr("Invalid arguments.\n\{usage()}")
       2
     }
   }

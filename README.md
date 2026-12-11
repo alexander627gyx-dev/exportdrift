@@ -2,7 +2,7 @@
 
 ExportDrift 是一个 MoonBit 库和命令行工具，在定期导入 CSV 前检查表头。它能按明确声明的别名识别合法改名，发现缺列、重名、额外列、顺序变更和多列争用同一字段，并给出下游可用的列位置映射。比如银行导出文件同时包含「交易编号」和 `Payment ID`，而两个名字都映射到同一个规范字段时，它会阻止导入脚本从两列中随意取一个。
 
-## 安装和运行
+## 运行命令行工具
 
 安装 [MoonBit 工具链](https://www.moonbitlang.com/download)（`moonc` 1.0.0-rc1 或更新版）和 Node.js 22.4+，然后从仓库根目录运行：
 
@@ -11,7 +11,7 @@ node scripts/check-version.mjs
 moon check --target js
 moon build --target js
 moon test --target js
-node scripts/smoke.mjs
+node scripts/smoke.mjs _build/js/debug/build/cmd/exportdrift/exportdrift.js
 ```
 
 用合成样例验证合法变更和应拦截的歧义：
@@ -28,7 +28,7 @@ moon run --target js cmd/exportdrift -- check examples/payments-contract.json ex
 | `check … payments-renamed.csv --json` | 三个规范字段分别映射到输入列 2、1、3，存在别名、额外列和重排，退出码为 0 |
 | `check … payments-broken.csv` | 两列都指向 `transaction_id`，且缺少 `amount`，退出码为 1 |
 
-可将 `snapshot` 的标准输出保存为 UTF-8 JSON，再添加允许的 `aliases`，按需设置额外列和顺序规则。`snapshot` 接受 `comma`、`semicolon` 或 `tab` 作为可选分隔符。`check` 的退出码 `0` 表示兼容，`1` 表示契约不兼容，`2` 表示参数或输入无效。JSON 报告的位置从 0 开始，终端显示从 1 开始。下游应仅在 `compatible` 为 `true` 时使用映射。
+可将 `snapshot` 的标准输出保存为 UTF-8 JSON，再添加允许的 `aliases`，按需设置额外列和顺序规则。`snapshot` 接受 `comma`、`semicolon` 或 `tab` 作为可选分隔符。`check` 的退出码 `0` 表示兼容，`1` 表示契约不兼容，`2` 表示参数或输入无效。退出码为 `2` 时，诊断写入标准错误，文件错误会标明文件类型和路径。JSON 报告的位置从 0 开始，终端显示从 1 开始。下游应仅在 `compatible` 为 `true` 时使用映射。
 
 ## 使用场景
 
@@ -40,13 +40,19 @@ moon run --target js cmd/exportdrift -- check examples/payments-contract.json ex
 
 ## 契约格式
 
-版本 1 包含 `version`、`delimiter`、`columns`、`allow_extra` 和 `enforce_order`。每列包含 `name`、`aliases`、`required`。规范名和别名不能重复。匹配区分大小写并保留空格，别名要显式声明。
+版本 1 包含 `version`、`delimiter`、`columns`、`allow_extra` 和 `enforce_order`。每列包含 `name`、`aliases`、`required`。`version` 的数值必须精确等于 `1`。JSON 字段、规范名和别名不能重复。匹配区分大小写并保留空格，别名要显式声明。
 
-`enforce_order` 只检查已匹配字段的相对顺序。允许的额外列可以插在中间，可选列可以缺席。空白表头、重名和多列争用同一字段都会使检查失败。
+`enforce_order` 只检查已匹配字段的相对顺序。允许的额外列可以插在中间，可选列可以缺席。空表头、空白列名、包含 NUL 的列名、重名和多列争用同一字段都会使检查失败。
 
-## MoonBit 库
+## 从 Mooncakes 安装库
 
-发布后可用 `moon add alexander627gyx-dev/exportdrift@0.1.0` 安装，并在调用方的 `moon.pkg` 中导入：
+在调用方的 MoonBit 项目根目录安装：
+
+```sh
+moon add alexander627gyx-dev/exportdrift
+```
+
+在调用方的 `moon.pkg` 中导入：
 
 ```text
 import {
@@ -62,9 +68,13 @@ fn validate_export(contract_json : String, csv : String) -> @drift.Report raise 
 }
 ```
 
-`header.mbt` 解析首个逻辑记录，支持 UTF-8 BOM、带引号的分隔符、转义引号和列名内换行。`contract.mbt` 校验契约，`check.mbt` 判断兼容性，`cmd/exportdrift` 提供本地文件和命令行适配。CLI 最多读 65,537 字节来判断表头是否超过 64 KiB，仅解析首个逻辑记录。数据类型、行内容及业务规则由下游导入流程检查。
+`Report.compatible` 为 `true` 时，`Report.mapping` 给出规范字段名、原始列名和从 0 开始的列索引。`Report.issues` 列出阻塞错误和允许的变化，`blocking` 为 `true` 表示必须拦截导入。
 
-GitHub Actions 运行编译器版本检查、静态检查、构建、单元测试、集成测试和打包检查。
+`header.mbt` 解析首个逻辑记录，支持 UTF-8 BOM、带引号的分隔符、转义引号和列名内换行。`contract.mbt` 校验契约，`check.mbt` 判断兼容性，`cmd/exportdrift` 提供本地文件和命令行适配。CSV 表头上限为 64 KiB，契约 JSON 上限为 4 MiB。CLI 只解析 CSV 的首个逻辑记录。数据类型、行内容及业务规则由下游导入流程检查。
+
+## 验证和发布
+
+GitHub Actions 检查编译器版本、构建 CLI、运行单测以及 16,000 列宽表头等回归测试。同一个 JavaScript 构建产物会在 Node.js 22 和 24 上运行，成功后可从 CI 的 `exportdrift-mooncakes` 附件下载打包结果。Mooncakes 发布流程在上传前复用同一套构建、测试与打包检查。
 
 ## 开源与参考
 

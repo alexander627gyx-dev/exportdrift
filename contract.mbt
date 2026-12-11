@@ -104,10 +104,36 @@ pub fn Contract::validate(self : Contract) -> Unit raise ContractError {
 }
 
 ///|
-/// Decode and validate a JSON contract before using it for an import.
+fn significand_is_power_of_ten(number : String) -> Bool {
+  let mut seen_one = false
+  for ch in number {
+    match ch {
+      '0' | '.' => ()
+      '1' if !seen_one => seen_one = true
+      'e' | 'E' => break
+      _ => return false
+    }
+  }
+  seen_one
+}
+
+///|
+/// Decode and validate a JSON contract, rejecting duplicate object keys.
 pub fn parse_contract(input : String) -> Contract raise {
-  let contract : Contract = @json.from_json(@json.parse(input))
+  let json = @json.parse(
+    input,
+    reject_duplicate_keys=true,
+    preserve_number_repr=true,
+  )
+  let contract : Contract = @json.from_json(json)
   contract.validate()
+  // The decoded value is 1.0. Any nonzero significand digit beyond its
+  // single 1 means the original value was rounded.
+  if json is Object(fields) &&
+    fields.get("version") is Some(Number(_, repr=Some(number))) &&
+    !significand_is_power_of_ten(number) {
+    raise InvalidContract("only contract version 1 is supported")
+  }
   contract
 }
 
