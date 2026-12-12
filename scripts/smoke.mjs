@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -70,6 +70,26 @@ assert.equal(help.status, 0, help.stderr);
 assert.match(help.stdout, /Usage:/);
 assert.equal(help.stderr, '');
 
+if (compiled) {
+  const result = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [
+      compiled, 'check', contractPath, 'examples/payments-renamed.csv', '--json',
+    ], {
+      cwd: root,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 120000,
+    });
+    let stderr = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.once('error', reject);
+    child.once('close', status => resolve({ status, stderr }));
+    child.stdout.destroy();
+  });
+  assert.equal(result.status, 2, result.stderr);
+  assert.match(result.stderr, /^Cannot write to stdout:/m);
+}
+
 const dir = mkdtempSync(join(tmpdir(), 'exportdrift-smoke-'));
 const fixtures = [];
 function fixture(name, data) {
@@ -106,6 +126,11 @@ try {
     ['after-quote', '\uFEFF"金额"元\n', /unexpected text after a closing quote at position 5/],
     ['nul', '中🧾\0文\n', /NUL in the CSV header at position 3/],
     ['blank', 'id,,amount\n', /column names and aliases must not be blank/],
+    [
+      'duplicate-multiline',
+      '"first\nsecond","first\nsecond"\n',
+      /"first\\nsecond" \(column 2, first declared in column 1\)$/,
+    ],
   ];
   for (const [name, csv, message] of badColumns) {
     const invalid = run('snapshot', fixture(name + '.csv', csv));
@@ -113,7 +138,9 @@ try {
     assert.equal(invalid.stdout, '');
     assert.ok(invalid.stderr.startsWith('CSV '));
     assert.ok(invalid.stderr.includes(name + '.csv":'));
-    assert.match(invalid.stderr, message);
+    const diagnostic = invalid.stderr.trimEnd();
+    assert.equal(diagnostic.split('\n').length, 1);
+    assert.match(diagnostic, message);
   }
 
   const fullHeader = '\uFEFF' + 'x'.repeat(65529) + '🧾';
@@ -121,9 +148,30 @@ try {
   const headerAtLimit = run('snapshot', fixture('header-limit.csv', fullHeader + '\r\n'));
   assert.equal(headerAtLimit.status, 0, headerAtLimit.stderr);
   assert.equal(JSON.parse(headerAtLimit.stdout).columns[0].name, fullHeader.slice(1));
-  const headerOverLimit = run('snapshot', fixture('header-over-limit.csv', fullHeader + 'x\n'));
-  assert.equal(headerOverLimit.status, 2, headerOverLimit.stderr);
-  assert.match(headerOverLimit.stderr, /exceeds 65536 bytes/);
+  const headerAtEof = run('snapshot', fixture('header-limit-eof.csv', fullHeader));
+  assert.equal(headerAtEof.status, 0, headerAtEof.stderr);
+  assert.equal(headerAtEof.stdout, headerAtLimit.stdout);
+  for (const [name, suffix] of [['text', 'x'], ['quote', '"'], ['nul', '\0']]) {
+    const result = run('snapshot', fixture('header-over-limit-' + name + '.csv', fullHeader + suffix + '\n'));
+    assert.equal(result.status, 2, result.stderr);
+    assert.match(result.stderr, /exceeds 65536 bytes/);
+  }
+  const quotedNewline = '"' + 'x'.repeat(65535) + '\n"\n';
+  const quotedOverLimit = run('snapshot', fixture('quoted-newline-over-limit.csv', quotedNewline));
+  assert.equal(quotedOverLimit.status, 2, quotedOverLimit.stderr);
+  assert.match(quotedOverLimit.stderr, /exceeds 65536 bytes/);
+
+  // The first read ends inside the emoji and comes after a CRLF inside quotes.
+  const longName = 'start\r\n' + 'x'.repeat(4086) + '🧾"end';
+  const multiline = fixture('multiline-chunk.csv', Buffer.concat([
+    Buffer.from('"' + longName.replaceAll('"', '""') + '",amount\r\n'),
+    Buffer.alloc(8192, 0xff),
+  ]));
+  const multilineResult = run('snapshot', multiline);
+  assert.equal(multilineResult.status, 0, multilineResult.stderr);
+  assert.deepEqual(JSON.parse(multilineResult.stdout).columns.map(column => column.name), [
+    longName, 'amount',
+  ]);
 
   const invalidContractPath = fixture('invalid.json', JSON.stringify({ ...contract, version: 2 }));
   const invalidContract = run('check', invalidContractPath, wideCsv, '--json');
@@ -132,6 +180,12 @@ try {
   assert.match(invalidContract.stderr, /^Contract .+invalid\.json": only contract version 1 is supported/);
 
   const utf8Contract = '\uFEFF' + JSON.stringify({ ...contract, description: '月度对账🧾' });
+  const doubledBom = run(
+    'check', fixture('double-bom.json', '\uFEFF' + utf8Contract), 'examples/payments-baseline.csv',
+  );
+  assert.equal(doubledBom.status, 2, doubledBom.stderr);
+  assert.equal(doubledBom.stdout, '');
+  assert.match(doubledBom.stderr, /^Contract .+double-bom\.json":/);
   const fullContract = Buffer.alloc(4 * 1024 * 1024, ' ');
   fullContract.write(utf8Contract);
   const contractAtLimit = run(

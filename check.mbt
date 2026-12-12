@@ -47,7 +47,9 @@ pub fn check_header(
 ) -> Report raise ContractError {
   let owners = contract.index_contract()
   let seen : Map[String, Int32] = Map([])
-  let matches : Array[Array[Int32]] = contract.columns.map(fn(_) { [] })
+  // Most fields match at most once. Store lists only for ambiguous fields.
+  let first_positions = FixedArray::make(contract.columns.length(), -1)
+  let ambiguous_positions : Map[Int32, Array[Int32]] = Map([])
   let issues : Array[Issue] = []
   if header.is_empty() {
     issues.push({ code: "empty_header", name: "", indices: [], blocking: true, })
@@ -82,7 +84,16 @@ pub fn check_header(
       seen[name] = index
     }
     match owners.get(name) {
-      Some(owner) => matches[owner].push(index)
+      Some(owner) => {
+        let first = first_positions[owner]
+        if first < 0 {
+          first_positions[owner] = index
+        } else if ambiguous_positions.get(owner) is Some(positions) {
+          positions.push(index)
+        } else {
+          ambiguous_positions[owner] = [first, index]
+        }
+      }
       None =>
         issues.push({
           code: "extra_column",
@@ -93,46 +104,45 @@ pub fn check_header(
     }
   }
   let mapping : Array[Binding] = []
-  for index, column in contract.columns {
-    let positions = matches[index]
-    match positions[:] {
-      [] =>
-        if column.required {
-          issues.push({
-            code: "missing_required",
-            name: column.name,
-            indices: [],
-            blocking: true,
-          })
-        }
-      [observed_index] => {
-        let observed = header[observed_index]
-        mapping.push({ name: column.name, observed, index: observed_index, })
-        if observed != column.name {
-          issues.push({
-            code: "alias_used",
-            name: column.name,
-            indices: [observed_index],
-            blocking: false,
-          })
-        }
-      }
-      _ =>
-        issues.push({
-          code: "ambiguous_column",
-          name: column.name,
-          indices: positions,
-          blocking: true,
-        })
-    }
-  }
+  let has_ambiguity = !ambiguous_positions.is_empty()
   let reordered : Array[Int32] = []
   let mut highest = -1
-  for binding in mapping {
-    if binding.index < highest {
-      reordered.push(binding.index)
+  for index, column in contract.columns {
+    let observed_index = first_positions[index]
+    if observed_index < 0 {
+      if column.required {
+        issues.push({
+          code: "missing_required",
+          name: column.name,
+          indices: [],
+          blocking: true,
+        })
+      }
+      continue
+    }
+    if has_ambiguity && ambiguous_positions.get(index) is Some(positions) {
+      issues.push({
+        code: "ambiguous_column",
+        name: column.name,
+        indices: positions,
+        blocking: true,
+      })
+      continue
+    }
+    let observed = header[observed_index]
+    mapping.push({ name: column.name, observed, index: observed_index, })
+    if observed != column.name {
+      issues.push({
+        code: "alias_used",
+        name: column.name,
+        indices: [observed_index],
+        blocking: false,
+      })
+    }
+    if observed_index < highest {
+      reordered.push(observed_index)
     } else {
-      highest = binding.index
+      highest = observed_index
     }
   }
   if !reordered.is_empty() {

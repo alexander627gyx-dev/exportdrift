@@ -1,4 +1,18 @@
 ///|
+extern "js" fn watch_output_errors() -> Unit =
+  #| () => {
+  #|   process.stderr.on("error", () => { process.exitCode = 2; });
+  #|   process.stdout.on("error", error => {
+  #|     process.exitCode = 2;
+  #|     process.stderr.write("Cannot write to stdout: " + (error.code || "I/O error") + "\n");
+  #|   });
+  #| }
+
+///|
+extern "js" fn stdout(text : String) -> Unit =
+  #| (text) => { process.stdout.write(text + "\n"); }
+
+///|
 fn delimiter_named(name : String) -> @drift.Delimiter raise CliError {
   match name {
     "comma" => @drift.Comma
@@ -15,7 +29,7 @@ fn write_snapshot(path : String, delimiter : @drift.Delimiter) -> Int32 raise {
     @drift.InvalidContract(message) =>
       raise CliError("CSV \{Json(path).stringify()}: \{message}")
   }
-  println(contract.to_json().stringify(indent=2))
+  stdout(contract.to_json().stringify(indent=2))
   0
 }
 
@@ -29,7 +43,7 @@ fn check_files(
   let header = read_header(path, contract.separator())
   let report = @drift.check_header(contract, header)
   if as_json {
-    println(report.to_json().stringify(indent=2))
+    stdout(report.to_json().stringify(indent=2))
   } else {
     print_report(report)
   }
@@ -42,7 +56,7 @@ fn check_files(
 
 ///|
 fn print_report(report : @drift.Report) -> Unit {
-  println(
+  stdout(
     if report.compatible {
       "Compatible header"
     } else {
@@ -66,7 +80,7 @@ fn print_report(report : @drift.Report) -> Unit {
         "input columns \{columns} violate canonical relative order"
       _ => "column \{name}, input positions \{columns}"
     }
-    println("\{level} [\{issue.code}] \{detail}")
+    stdout("\{level} [\{issue.code}] \{detail}")
   }
 }
 
@@ -76,7 +90,7 @@ fn usage() -> String {
     #|Usage:
     #|  exportdrift snapshot <csv> [comma|semicolon|tab]
     #|  exportdrift check <contract.json> <csv> [--json]
-    #|Check exit codes: 0 compatible; 1 drift; 2 invalid input or usage.
+    #|Check exit codes: 0 compatible; 1 drift; 2 invalid input, usage, or I/O error.
   )
 }
 
@@ -89,7 +103,7 @@ fn run(args : Array[String]) -> Int32 raise {
     ["check", contract, csv] => check_files(contract, csv, false)
     ["check", contract, csv, "--json"] => check_files(contract, csv, true)
     ["--help"] | ["-h"] => {
-      println(usage())
+      stdout(usage())
       0
     }
     _ => {
@@ -101,6 +115,7 @@ fn run(args : Array[String]) -> Int32 raise {
 
 ///|
 fn main {
+  watch_output_errors()
   let code = try {
     let args : Array[String] = @json.from_json(@json.parse(node_args()))
     run(args)

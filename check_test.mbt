@@ -30,13 +30,15 @@ test "allowed aliases bind to canonical columns; optional fields may be absent" 
 
 ///|
 test "required columns missing and aliases competing are reported together" {
-  let report = @exportdrift.check_header(import_contract(), ["id", "Record ID"])
+  let report = @exportdrift.check_header(import_contract(), [
+    "id", "Record ID", "记录编号",
+  ])
   assert_false(report.compatible)
   assert_true(report.mapping.is_empty())
   assert_eq(report.issues.map(fn(issue) { issue.code }), [
     "ambiguous_column", "missing_required",
   ])
-  assert_eq(report.issues[0].indices, [0, 1])
+  assert_eq(report.issues[0].indices, [0, 1, 2])
 }
 
 ///|

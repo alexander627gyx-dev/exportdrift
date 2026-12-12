@@ -9,6 +9,19 @@ test "snapshot creates a strict and round-trippable JSON contract" {
 }
 
 ///|
+test "parse a contract with a single leading byte order mark" {
+  let original = @exportdrift.snapshot_header(["id"], Comma)
+  let json = original.to_json().stringify()
+  assert_eq(@exportdrift.parse_contract("\u{feff}\{json}"), original)
+  assert_true(
+    (Ok(@exportdrift.parse_contract("\u{feff}\u{feff}\{json}")) catch {
+      e => Err(e)
+    })
+    is Err(_),
+  )
+}
+
+///|
 test "version 1 accepts equivalent JSON numbers without accepting rounding" {
   let input = fn(version : String) {
     "{\"version\":\{version},\"delimiter\":\"comma\",\"columns\":[{\"name\":\"id\",\"aliases\":[],\"required\":true}],\"allow_extra\":false,\"enforce_order\":true}"

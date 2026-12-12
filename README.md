@@ -28,7 +28,7 @@ moon run --target js cmd/exportdrift -- check examples/payments-contract.json ex
 | `check … payments-renamed.csv --json` | 三个规范字段分别映射到输入列 2、1、3，存在别名、额外列和重排，退出码为 0 |
 | `check … payments-broken.csv` | 两列都指向 `transaction_id`，且缺少 `amount`，退出码为 1 |
 
-可将 `snapshot` 的标准输出保存为 UTF-8 JSON，再添加允许的 `aliases`，按需设置额外列和顺序规则。`snapshot` 接受 `comma`、`semicolon` 或 `tab` 作为可选分隔符。`check` 的退出码 `0` 表示兼容，`1` 表示契约不兼容，`2` 表示参数或输入无效。退出码为 `2` 时，诊断写入标准错误，文件错误会标明文件类型和路径。JSON 报告的位置从 0 开始，终端显示从 1 开始。下游应仅在 `compatible` 为 `true` 时使用映射。
+可将 `snapshot` 的标准输出保存为 UTF-8 JSON，再添加允许的 `aliases`，按需设置额外列和顺序规则。`snapshot` 接受 `comma`、`semicolon` 或 `tab` 作为可选分隔符。`check` 的退出码 `0` 表示兼容，`1` 表示契约不兼容，`2` 表示参数无效、输入无效或读写失败。退出码为 `2` 时，诊断写入标准错误，输入文件错误会标明文件类型和路径。JSON 报告的位置从 0 开始，终端显示从 1 开始。下游应仅在 `compatible` 为 `true` 时使用映射。
 
 ## 使用场景
 
@@ -40,7 +40,7 @@ moon run --target js cmd/exportdrift -- check examples/payments-contract.json ex
 
 ## 契约格式
 
-版本 1 包含 `version`、`delimiter`、`columns`、`allow_extra` 和 `enforce_order`。每列包含 `name`、`aliases`、`required`。`version` 的数值必须精确等于 `1`。JSON 字段、规范名和别名不能重复。匹配区分大小写并保留空格，别名要显式声明。
+版本 1 包含 `version`、`delimiter`、`columns`、`allow_extra` 和 `enforce_order`。每列包含 `name`、`aliases`、`required`。`version` 的数值必须精确等于 `1`。CLI 和库均允许契约 JSON 开头带一个 UTF-8 BOM。JSON 字段、规范名和别名不能重复。匹配区分大小写并保留空格，别名要显式声明。
 
 `enforce_order` 只检查已匹配字段的相对顺序。允许的额外列可以插在中间，可选列可以缺席。空表头、空白列名、包含 NUL 的列名、重名和多列争用同一字段都会使检查失败。
 
@@ -70,7 +70,7 @@ fn validate_export(contract_json : String, csv : String) -> @drift.Report raise 
 
 `Report.compatible` 为 `true` 时，`Report.mapping` 给出规范字段名、原始列名和从 0 开始的列索引。`Report.issues` 列出阻塞错误和允许的变化，`blocking` 为 `true` 表示必须拦截导入。
 
-`header.mbt` 解析首个逻辑记录，支持 UTF-8 BOM、带引号的分隔符、转义引号和列名内换行。`contract.mbt` 校验契约，`check.mbt` 判断兼容性，`cmd/exportdrift` 提供本地文件和命令行适配。CSV 表头上限为 64 KiB，契约 JSON 上限为 4 MiB。CLI 只解析 CSV 的首个逻辑记录。数据类型、行内容及业务规则由下游导入流程检查。
+`header.mbt` 解析首个逻辑记录，支持 UTF-8 BOM、带引号的分隔符、转义引号和列名内换行。`contract.mbt` 校验契约，`check.mbt` 判断兼容性，`cmd/exportdrift` 提供本地文件和命令行适配。CLI 分段读取 CSV，找到首个完整逻辑记录后停止。CSV 表头上限为 64 KiB，包含 BOM 和引号内的换行，记录末尾的换行符另计。契约 JSON 上限为 4 MiB。数据类型、行内容及业务规则由下游导入流程检查。
 
 ## 验证和发布
 

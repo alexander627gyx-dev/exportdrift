@@ -53,7 +53,8 @@ pub fn Contract::separator(self : Contract) -> Delimiter raise ContractError {
     "comma" => Comma
     "semicolon" => Semicolon
     "tab" => Tab
-    value => raise InvalidContract("unsupported delimiter: \{value}")
+    value =>
+      raise InvalidContract("unsupported delimiter: \{Json(value).stringify()}")
   }
 }
 
@@ -64,15 +65,22 @@ fn register_name(
   index : Int32,
 ) -> Unit raise ContractError {
   if name.trim().is_empty() {
-    raise InvalidContract("column names and aliases must not be blank")
+    raise InvalidContract(
+      "column names and aliases must not be blank (column \{index + 1})",
+    )
   }
   for ch in name {
     if ch == '\u{0000}' {
-      raise InvalidContract("column names and aliases must not contain NUL")
+      raise InvalidContract(
+        "column names and aliases must not contain NUL (column \{index + 1})",
+      )
     }
   }
-  if owners.contains(name) {
-    raise InvalidContract("name or alias is declared more than once: \{name}")
+  if owners.get(name) is Some(previous) {
+    let label = Json(name).stringify()
+    raise InvalidContract(
+      "name or alias is declared more than once: \{label} (column \{index + 1}, first declared in column \{previous + 1})",
+    )
   }
   owners[name] = index
 }
@@ -118,10 +126,12 @@ fn significand_is_power_of_ten(number : String) -> Bool {
 }
 
 ///|
-/// Decode and validate a JSON contract, rejecting duplicate object keys.
+/// Decode and validate a JSON contract with an optional leading BOM.
+/// Duplicate object keys are rejected.
 pub fn parse_contract(input : String) -> Contract raise {
+  let content = if input.has_prefix("\u{feff}") { input[1:] } else { input[:] }
   let json = @json.parse(
-    input,
+    content,
     reject_duplicate_keys=true,
     preserve_number_repr=true,
   )
