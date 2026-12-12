@@ -87,7 +87,9 @@ extern "js" fn node_read_prefix(
   #|       fs.closeSync(fd);
   #|     }
   #|   } catch (error) {
-  #|     return { text: "", eof: false, error: String(error.message) };
+  #|     // Node includes the raw filename in filesystem diagnostics.
+  #|     const message = String(error.message).replace(/[\u0000-\u001f]/g, ch => JSON.stringify(ch).slice(1, -1));
+  #|     return { text: "", eof: false, error: message };
   #|   }
   #| }
 
@@ -114,24 +116,57 @@ fn unpack(result : IoResult) -> IoResult raise CliError {
 }
 
 ///|
-fn header_character_position(bytes : String, position : Int32) -> Int32 raise {
-  // Decode the bytes before the offending character to count Unicode scalars.
-  let before = unpack(node_decode_header(bytes[:position - 1].to_owned()))
-  before.text().char_length() + 1
+fn utf8_scalar_end(bytes : String, position : Int32) -> Int32 {
+  let lead = bytes[position - 1]
+  let extra = if lead >= 0xF5 {
+    0
+  } else if lead >= 0xF0 {
+    3
+  } else if lead >= 0xE0 {
+    2
+  } else if lead >= 0xC2 {
+    1
+  } else {
+    0
+  }
+  position + extra
+}
+
+///|
+fn header_character_position(
+  bytes : String,
+  position : Int32,
+  eof~ : Bool,
+) -> Int32 raise CliError {
+  // Include the offending scalar so invalid UTF-8 there takes precedence.
+  let end = utf8_scalar_end(bytes, position)
+  if end > bytes.length() && !eof {
+    // The read boundary may fall inside this character.
+    let before = unpack(node_decode_header(bytes[:position - 1].to_owned()))
+    return before.text().char_length() + 1
+  }
+  let decoded = unpack(node_decode_header(bytes.clamped_view(end~).to_owned()))
+  decoded.text().char_length()
 }
 
 ///|
 fn header_error_message(
   error : @drift.HeaderError,
   bytes : String,
-) -> String raise {
+  eof~ : Bool,
+) -> String raise CliError {
   match error {
     @drift.UnexpectedQuote(position) =>
-      "unexpected quote at position \{header_character_position(bytes, position)}"
+      "unexpected quote at position \{header_character_position(bytes, position, eof~)}"
     @drift.TextAfterQuote(position) =>
-      "unexpected text after a closing quote at position \{header_character_position(bytes, position)}"
+      "unexpected text after a closing quote at position \{header_character_position(bytes, position, eof~)}"
     @drift.NulInHeader(position) =>
-      "NUL in the CSV header at position \{header_character_position(bytes, position)}"
+      "NUL in the CSV header at position \{header_character_position(bytes, position, eof~)}"
+    @drift.UnclosedQuote => {
+      // The open quoted field makes all bytes up to EOF part of the header.
+      ignore(unpack(node_decode_header(bytes)))
+      error.description()
+    }
     _ => error.description()
   }
 }
@@ -149,23 +184,20 @@ fn csv_bom_length(bytes : String) -> Int32 {
 fn read_header(
   path : String,
   delimiter : @drift.Delimiter,
-) -> Array[String] raise {
+) -> Array[String] raise CliError {
   try {
     let max_bytes = 65536
     let prefix = unpack(
       node_read_prefix(path, max_bytes, false, bytes => {
         let skipped = csv_bom_length(bytes)
+        let raw = bytes[skipped:].to_owned()
         try {
-          ignore(
-            @drift.header_length(
-              bytes[skipped:].to_owned(),
-              delimiter,
-              eof=false,
-            ),
-          )
+          ignore(@drift.header_length(raw, delimiter, eof=false))
           true
         } catch {
           @drift.IncompleteHeader => false
+          @drift.TextAfterQuote(position) =>
+            utf8_scalar_end(raw, position) <= raw.length()
           _ => true
         }
       }),
@@ -173,10 +205,11 @@ fn read_header(
     let text = prefix.text()
     let skipped = csv_bom_length(text)
     let raw = text[skipped:].to_owned()
-    let length = @drift.header_length(raw, delimiter, eof=prefix.eof()) catch {
+    let eof = prefix.eof()
+    let length = @drift.header_length(raw, delimiter, eof~) catch {
       @drift.IncompleteHeader =>
         raise CliError("CSV header exceeds 65536 bytes")
-      error => raise CliError(header_error_message(error, raw))
+      error => raise CliError(header_error_message(error, raw, eof~))
     }
     if length + skipped > max_bytes {
       raise CliError("CSV header exceeds 65536 bytes")
@@ -189,8 +222,6 @@ fn read_header(
   } catch {
     CliError(message) =>
       raise CliError("CSV \{Json(path).stringify()}: \{message}")
-    error =>
-      raise CliError("CSV \{Json(path).stringify()}: \{error.to_string()}")
   }
 }
 

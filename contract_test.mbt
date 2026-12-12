@@ -80,3 +80,19 @@ test "duplicate aliases and version mismatches are rejected" {
     is Err(_),
   )
 }
+
+///|
+test "contract validation rejects NUL in an alias after a Unicode scalar" {
+  let original = @exportdrift.snapshot_header(["id"], Comma)
+  let contract = {
+    ..original,
+    columns: [{ ..original.columns[0], aliases: ["🧾\u{0000}备注"], }],
+  }
+  let message = try {
+    contract.validate()
+    ""
+  } catch {
+    @exportdrift.InvalidContract(message) => message
+  }
+  assert_eq(message, "column names and aliases must not contain NUL (column 1)")
+}

@@ -56,13 +56,15 @@ fn check_files(
 
 ///|
 fn print_report(report : @drift.Report) -> Unit {
-  stdout(
+  let batch = StringBuilder()
+  batch.write_string(
     if report.compatible {
       "Compatible header"
     } else {
       "Incompatible header"
     },
   )
+  let mut lines = 1
   for issue in report.issues {
     let level = if issue.blocking { "ERROR" } else { "INFO" }
     let name = Json(issue.name).stringify()
@@ -80,8 +82,18 @@ fn print_report(report : @drift.Report) -> Unit {
         "input columns \{columns} violate canonical relative order"
       _ => "column \{name}, input positions \{columns}"
     }
-    stdout("\{level} [\{issue.code}] \{detail}")
+    // Batch adjacent lines so wide reports do not queue one write per issue.
+    if lines == 256 {
+      stdout(batch.to_string())
+      batch.reset()
+      lines = 0
+    } else {
+      batch.write_char('\n')
+    }
+    batch.write_string("\{level} [\{issue.code}] \{detail}")
+    lines += 1
   }
+  stdout(batch.to_string())
 }
 
 ///|

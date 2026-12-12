@@ -110,6 +110,21 @@ try {
   const wideReport = JSON.parse(wideCheck.stdout);
   assert.equal(wideReport.mapping.length, wideColumns.length);
   assert.deepEqual(wideReport.issues, []);
+  const wideHuman = run('check', contractPath, wideCsv);
+  assert.equal(wideHuman.status, 1, wideHuman.stderr);
+  const lines = wideHuman.stdout.split('\n');
+  assert.equal(lines[0], 'Incompatible header');
+  for (const column of [1, 255, 256, wideColumns.length]) {
+    const name = JSON.stringify(wideColumns[column - 1]);
+    assert.equal(lines[column], 'INFO [extra_column] unexpected name ' + name + ' at input column [' + column + ']');
+  }
+  assert.equal(lines.at(-1), '');
+
+  const missingWithNewline = join(dir, 'missing\nfixture.csv');
+  const escapedPath = run('snapshot', missingWithNewline);
+  assert.equal(escapedPath.status, 2, escapedPath.stderr);
+  assert.equal(escapedPath.stderr.trimEnd().split(/[\r\n]/).length, 1);
+  assert.ok(escapedPath.stderr.includes(JSON.stringify(missingWithNewline)));
 
   const partial = fixture('partial.csv', '"' + 'x'.repeat(65536));
   const overLimit = run('snapshot', partial);
@@ -120,10 +135,24 @@ try {
   const invalidHeader = run('snapshot', malformed);
   assert.equal(invalidHeader.status, 2);
   assert.match(invalidHeader.stderr, /^CSV .+malformed\.csv": invalid UTF-8/);
+  const quotedEncodingErrors = [
+    ['bad-lead', '"金额"', [0xff, 0x0a]],
+    ['bad-continuation', '"金额"', [0xe2, 0x28, 0xa1, 0x0a]],
+    ['truncated-scalar', '"金额"', [0xf0, 0x9f]],
+    ['unclosed-invalid', '"金额', [0xff, 0x0a]],
+    ['truncated-at-read-boundary', '"a\n' + 'x'.repeat(4090) + '"', [0xf0, 0x9f]],
+  ];
+  for (const [name, start, invalidBytes] of quotedEncodingErrors) {
+    const data = Buffer.concat([Buffer.from(start), Buffer.from(invalidBytes)]);
+    const result = run('snapshot', fixture(name + '.csv', data));
+    assert.equal(result.status, 2, result.stderr);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /^CSV .+\.csv": invalid UTF-8\n$/);
+  }
 
   const badColumns = [
     ['quote', '交易🧾"编号\n', /unexpected quote at position 4/],
-    ['after-quote', '\uFEFF"金额"元\n', /unexpected text after a closing quote at position 5/],
+    ['after-quote', '\uFEFF"金额"🧾\n', /unexpected text after a closing quote at position 5/],
     ['nul', '中🧾\0文\n', /NUL in the CSV header at position 3/],
     ['blank', 'id,,amount\n', /column names and aliases must not be blank/],
     [

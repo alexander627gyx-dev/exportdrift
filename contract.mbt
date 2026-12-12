@@ -69,20 +69,20 @@ fn register_name(
       "column names and aliases must not be blank (column \{index + 1})",
     )
   }
-  for ch in name {
-    if ch == '\u{0000}' {
-      raise InvalidContract(
-        "column names and aliases must not contain NUL (column \{index + 1})",
-      )
-    }
-  }
-  if owners.get(name) is Some(previous) {
-    let label = Json(name).stringify()
+  if name.contains("\u{0000}") {
     raise InvalidContract(
-      "name or alias is declared more than once: \{label} (column \{index + 1}, first declared in column \{previous + 1})",
+      "column names and aliases must not contain NUL (column \{index + 1})",
     )
   }
-  owners[name] = index
+  owners.update(name, previous => {
+    if previous is Some(first_index) {
+      let label = Json(name).stringify()
+      raise InvalidContract(
+        "name or alias is declared more than once: \{label} (column \{index + 1}, first declared in column \{first_index + 1})",
+      )
+    }
+    Some(index)
+  })
 }
 
 ///|
@@ -96,7 +96,7 @@ fn Contract::index_contract(
   if self.columns.is_empty() {
     raise InvalidContract("a contract must declare at least one column")
   }
-  let owners : Map[String, Int32] = Map([])
+  let owners : Map[String, Int32] = Map([], capacity=self.columns.length())
   for index, column in self.columns {
     register_name(owners, column.name, index)
     for alternate in column.aliases {
