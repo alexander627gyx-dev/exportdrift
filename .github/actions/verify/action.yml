@@ -1,9 +1,12 @@
 name: Verify ExportDrift
-description: Build, test, and package the current ExportDrift revision.
+description: Build and test ExportDrift and verify the extracted Mooncakes archive.
 
 runs:
   using: composite
   steps:
+    - uses: actions/setup-node@v5
+      with:
+        node-version: '22'
     - name: Install the official MoonBit toolchain
       shell: bash
       run: |
@@ -13,6 +16,7 @@ runs:
     - name: Check the compiler version and module
       shell: bash
       run: |
+        node --test scripts/check-version.test.mjs
         node scripts/check-version.mjs
         moon check --target js --deny-warn
     - name: Build the CLI and run MoonBit tests
@@ -23,6 +27,15 @@ runs:
     - name: Test the built CLI
       shell: bash
       run: node scripts/smoke.mjs _build/js/debug/build/cmd/exportdrift/exportdrift.js
-    - name: Build the Mooncakes package
+    - name: Build and test the extracted Mooncakes package
       shell: bash
-      run: moon package
+      run: |
+        moon info --target js
+        moon package
+        node scripts/check-package.mjs _build/publish/*.zip
+    - uses: actions/setup-node@v5
+      with:
+        node-version: '24'
+    - name: Test the same CLI on Node.js 24
+      shell: bash
+      run: node scripts/smoke.mjs _build/js/debug/build/cmd/exportdrift/exportdrift.js

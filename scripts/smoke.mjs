@@ -141,6 +141,9 @@ try {
     ['truncated-scalar', '"金额"', [0xf0, 0x9f]],
     ['unclosed-invalid', '"金额', [0xff, 0x0a]],
     ['truncated-at-read-boundary', '"a\n' + 'x'.repeat(4090) + '"', [0xf0, 0x9f]],
+    ['bad-at-limit', '"' + 'x'.repeat(65532) + '"', [0xf0, 0x28, 0x80, 0x80]],
+    ['truncated-before-lf', '"' + 'x'.repeat(65532) + '"', [0xf0, 0x9f, 0x0a]],
+    ['truncated-before-cr', '"' + 'x'.repeat(65533) + '"', [0xe2, 0x0d, 0x0a]],
   ];
   for (const [name, start, invalidBytes] of quotedEncodingErrors) {
     const data = Buffer.concat([Buffer.from(start), Buffer.from(invalidBytes)]);
@@ -153,8 +156,10 @@ try {
   const badColumns = [
     ['quote', '交易🧾"编号\n', /unexpected quote at position 4/],
     ['after-quote', '\uFEFF"金额"🧾\n', /unexpected text after a closing quote at position 5/],
+    ['valid-prefix-at-limit', '"' + 'x'.repeat(65532) + '"🧾\n', /closing quote at position 65535/],
     ['nul', '中🧾\0文\n', /NUL in the CSV header at position 3/],
     ['blank', 'id,,amount\n', /column names and aliases must not be blank/],
+    ['unicode-blank', 'id,\u3000\u00a0\n', /must not be blank \(column 2\)/],
     [
       'duplicate-multiline',
       '"first\nsecond","first\nsecond"\n',
@@ -171,6 +176,24 @@ try {
     assert.equal(diagnostic.split('\n').length, 1);
     assert.match(diagnostic, message);
   }
+
+  const controls = 'note\u0085\u009b31m\u2028\u2029\u202e尾';
+  const escaped = 'note\\u0085\\u009b31m\\u2028\\u2029\\u202e尾';
+  const controlCsv = fixture('controls.csv', 'transaction_id,amount,settled_at,' + controls + '\n');
+  const textReport = run('check', contractPath, controlCsv);
+  assert.equal(textReport.status, 0, textReport.stderr);
+  assert.equal(textReport.stdout,
+    'Compatible header\nINFO [extra_column] unexpected name "' + escaped + '" at input column [4]\n');
+  const jsonReport = run('check', contractPath, controlCsv, '--json');
+  assert.equal(jsonReport.status, 0, jsonReport.stderr);
+  assert.equal(JSON.parse(jsonReport.stdout).issues[0].name, controls);
+  const controlSnapshot = run('snapshot', controlCsv);
+  assert.equal(controlSnapshot.status, 0, controlSnapshot.stderr);
+  assert.equal(JSON.parse(controlSnapshot.stdout).columns[3].name, controls);
+  const repeated = run('snapshot', fixture('duplicate-controls.csv', controls + ',' + controls));
+  assert.equal(repeated.status, 2, repeated.stderr);
+  assert.ok(repeated.stderr.includes('"' + escaped + '"'));
+  assert.doesNotMatch(repeated.stderr, /[\u0085\u009b\u2028\u2029\u202e]/u);
 
   const fullHeader = '\uFEFF' + 'x'.repeat(65529) + '🧾';
   assert.equal(Buffer.byteLength(fullHeader), 65536);
@@ -235,6 +258,32 @@ try {
   assert.match(malformedContract.stderr, /^Contract .+malformed-contract\.json": invalid UTF-8/);
 
   const contractJson = JSON.stringify(contract);
+  const huge = '🧾'.repeat(4096);
+  const longDuplicate = run('snapshot', fixture('long-duplicate.csv', huge + ',' + huge));
+  assert.equal(longDuplicate.status, 2);
+  assert.equal(longDuplicate.stdout, '');
+  assert.ok(Buffer.byteLength(longDuplicate.stderr) < 4096);
+  assert.match(longDuplicate.stderr, /long-duplicate\.csv": .+\[truncated\].+first declared in column 1\)\n$/);
+  assert.doesNotMatch(longDuplicate.stderr, /\uFFFD/);
+  for (const [name, contents, start, end] of [
+    ['long-delimiter', JSON.stringify({ ...contract, delimiter: huge }),
+      /unsupported delimiter/, /🧾"$/],
+    ['long-alias', JSON.stringify({ ...contract, columns: [
+      { ...contract.columns[0], aliases: [huge, huge] },
+    ] }), /declared more than once/, /first declared in column 1\)$/],
+    ['long-key', '{"' + huge + '":1,"' + huge + '":2}',
+      /Duplicate key/i, /at line 1, column \d+$/],
+  ]) {
+    const result = run('check', fixture(name + '.json', contents), wideCsv, '--json');
+    assert.equal(result.status, 2);
+    assert.equal(result.stdout, '');
+    assert.ok(Buffer.byteLength(result.stderr) < 4096);
+    assert.match(result.stderr, start);
+    assert.match(result.stderr, /\[truncated\]/);
+    assert.match(result.stderr.trimEnd(), end);
+    assert.doesNotMatch(result.stderr, /\uFFFD/);
+  }
+
   for (const [name, contents, message] of [
     ['fractional-version', contractJson.replace('"version":1', '"version":1.5'), /expected integer/i],
     ['duplicate-version', contractJson.replace('"version":1', '"version":2,"version":1'), /duplicate key "version"/i],

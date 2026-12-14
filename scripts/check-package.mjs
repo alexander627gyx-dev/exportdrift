@@ -1,0 +1,78 @@
+import { spawnSync } from 'node:child_process';
+import {
+  existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+// Keep the distribution explicit. Run moon info before packaging to generate
+// both interface files in the checkout.
+const expected = new Set([
+  'LICENSE', 'README.md', 'moon.mod', 'moon.pkg', 'pkg.generated.mbti',
+  'check.mbt', 'check_test.mbt', 'contract.mbt', 'contract_test.mbt',
+  'header.mbt', 'header_test.mbt',
+  'cmd/exportdrift/io.mbt', 'cmd/exportdrift/main.mbt',
+  'cmd/exportdrift/moon.pkg', 'cmd/exportdrift/pkg.generated.mbti',
+  'examples/payments-baseline.csv', 'examples/payments-broken.csv',
+  'examples/payments-contract.json', 'examples/payments-renamed.csv',
+  'scripts/check-package.mjs', 'scripts/check-version.mjs',
+  'scripts/check-version.test.mjs', 'scripts/smoke.mjs',
+]);
+
+if (process.argv.length !== 3) {
+  throw Error('Expected exactly one Mooncakes ZIP archive.');
+}
+const archive = resolve(process.argv[2]);
+if (!existsSync(archive) || !statSync(archive).isFile()) {
+  throw Error('Mooncakes archive not found: ' + archive);
+}
+
+const tempRoot = realpathSync(tmpdir());
+const prefix = 'exportdrift-package-';
+const directory = mkdtempSync(join(tempRoot, prefix));
+
+function run(command, args) {
+  const result = spawnSync(command, args, {
+    cwd: directory,
+    stdio: 'inherit',
+    timeout: 120000,
+  });
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    throw Error(command + ' ' + args.join(' ') + ' failed (' + (result.signal || result.status) + ').');
+  }
+}
+
+try {
+  if (process.platform === 'win32') {
+    run('tar.exe', ['-xf', archive]);
+  } else {
+    run('unzip', ['-q', archive]);
+  }
+  // Verify the entire extracted tree before building or running any of it.
+  for (const path of readdirSync(directory, { recursive: true })) {
+    const file = path.split(sep).join('/');
+    const entry = join(directory, path);
+    const stat = lstatSync(entry);
+    if (stat.isDirectory()) continue;
+    if (!stat.isFile() || !expected.delete(file)) {
+      throw Error('Unexpected Mooncakes archive entry: ' + JSON.stringify(file));
+    }
+    if (!readFileSync(entry).equals(readFileSync(join(root, path)))) {
+      throw Error('Mooncakes archive differs from checkout: ' + file);
+    }
+  }
+  if (expected.size) throw Error('Missing Mooncakes archive files: ' + [...expected].join(', '));
+  run('moon', ['check', '--target', 'js', '--deny-warn']);
+  run('moon', ['build', '--target', 'js']);
+  run(process.execPath, ['scripts/smoke.mjs', '_build/js/debug/build/cmd/exportdrift/exportdrift.js']);
+  console.log('Extracted Mooncakes archive passed the build and CLI checks.');
+} finally {
+  const target = realpathSync(directory);
+  if (dirname(target) !== tempRoot || !basename(target).startsWith(prefix)) {
+    throw Error('The package verification directory moved during the check.');
+  }
+  rmSync(target, { recursive: true });
+}

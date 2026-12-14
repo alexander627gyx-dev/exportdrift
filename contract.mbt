@@ -59,12 +59,18 @@ pub fn Contract::separator(self : Contract) -> Delimiter raise ContractError {
 }
 
 ///|
+// String::trim() only covers a subset of Unicode whitespace.
+fn is_blank_name(name : String) -> Bool {
+  name.all(Char::is_whitespace)
+}
+
+///|
 fn register_name(
   owners : Map[String, Int32],
   name : String,
   index : Int32,
 ) -> Unit raise ContractError {
-  if name.trim().is_empty() {
+  if is_blank_name(name) {
     raise InvalidContract(
       "column names and aliases must not be blank (column \{index + 1})",
     )
@@ -112,17 +118,40 @@ pub fn Contract::validate(self : Contract) -> Unit raise ContractError {
 }
 
 ///|
-fn significand_is_power_of_ten(number : String) -> Bool {
-  let mut seen_one = false
-  for ch in number {
+// The JSON lexer has checked the grammar. A value of exactly one has just
+// one nonzero digit and the exponent shifts it to the units place.
+fn version_is_one(number : String) -> Bool {
+  if number == "1" {
+    return true
+  }
+  let (mantissa, exponent) = match number.find_by(ch => ch is ('e' | 'E')) {
+    Some(i) => (number[:i], number[i + 1:])
+    None => (number[:], ""[:])
+  }
+  let mut digits = 0
+  let mut point = -1
+  let mut one = -1
+  for ch in mantissa {
     match ch {
-      '0' | '.' => ()
-      '1' if !seen_one => seen_one = true
-      'e' | 'E' => break
+      '.' => point = digits
+      '0' => digits += 1
+      '1' if one < 0 => {
+        digits += 1
+        one = digits
+      }
       _ => return false
     }
   }
-  seen_one
+  guard one >= 0 else { return false }
+  let shift = one - (if point < 0 { digits } else { point })
+  // Compare decimal text so even very long exponents cannot overflow.
+  let magnitude = exponent.trim_start(chars="+-0")
+  if shift == 0 {
+    magnitude.is_empty()
+  } else {
+    exponent.has_prefix("-") == (shift < 0) &&
+    magnitude == shift.abs().to_string()[:]
+  }
 }
 
 ///|
@@ -135,15 +164,18 @@ pub fn parse_contract(input : String) -> Contract raise {
     reject_duplicate_keys=true,
     preserve_number_repr=true,
   )
+  // Rounding or exponent clamping can change the value in either direction.
+  if json is Object(fields) &&
+    fields.get("version") is Some(Number(value, repr=Some(number))) {
+    let exact = version_is_one(number)
+    if exact && value != 1.0 {
+      fields["version"] = Json(1)
+    } else if !exact && value == 1.0 {
+      raise InvalidContract("only contract version 1 is supported")
+    }
+  }
   let contract : Contract = @json.from_json(json)
   contract.validate()
-  // The decoded value is 1.0. Any nonzero significand digit beyond its
-  // single 1 means the original value was rounded.
-  if json is Object(fields) &&
-    fields.get("version") is Some(Number(_, repr=Some(number))) &&
-    !significand_is_power_of_ten(number) {
-    raise InvalidContract("only contract version 1 is supported")
-  }
   contract
 }
 

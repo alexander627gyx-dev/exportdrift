@@ -24,8 +24,34 @@ extern "js" fn node_args() -> String =
   #| () => JSON.stringify(process.argv.slice(2))
 
 ///|
-extern "js" fn stderr(text : String) -> Unit =
+// JSON quoting leaves C1 controls, Unicode line breaks and bidi controls intact.
+// Escape them only in diagnostics, preserving the original names in JSON output.
+extern "js" fn terminal_text(text : String) -> String =
+  #| text => text.replace(/[\u007f-\u009f\u2028\u2029\p{Bidi_Control}]/gu,
+  #|   ch => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"))
+
+///|
+extern "js" fn write_stderr(text : String) -> Unit =
   #| (text) => { process.stderr.write(text + "\n"); }
+
+///|
+fn stderr(text : String) -> Unit {
+  write_stderr(terminal_text(text))
+}
+
+///|
+// Preserve the error kind and trailing location without echoing megabytes
+// of input. Keep the file path outside the abbreviated detail.
+fn diagnostic_detail(message : String) -> String {
+  if message.length() > 512 &&
+    message.offset_of_nth_char(384) is Some(head) &&
+    message.offset_of_nth_char(-128) is Some(tail) &&
+    head < tail {
+    "\{message[:head]} [truncated] \{message[tail:]}"
+  } else {
+    message
+  }
+}
 
 ///|
 extern "js" fn exit_with(code : Int32) -> Unit =
@@ -94,11 +120,12 @@ extern "js" fn node_read_prefix(
   #| }
 
 ///|
-extern "js" fn node_decode_header(text : String) -> IoResult =
-  #| (text) => {
+extern "js" fn node_decode_header(text : String, partial : Bool) -> IoResult =
+  #| (text, partial) => {
   #|   try {
+  #|     const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   #|     return {
-  #|       text: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.from(text, "latin1")),
+  #|       text: decoder.decode(Buffer.from(text, "latin1"), { stream: partial }),
   #|       eof: true, error: ""
   #|     };
   #|   } catch {
@@ -140,13 +167,13 @@ fn header_character_position(
 ) -> Int32 raise CliError {
   // Include the offending scalar so invalid UTF-8 there takes precedence.
   let end = utf8_scalar_end(bytes, position)
-  if end > bytes.length() && !eof {
-    // The read boundary may fall inside this character.
-    let before = unpack(node_decode_header(bytes[:position - 1].to_owned()))
-    return before.text().char_length() + 1
-  }
-  let decoded = unpack(node_decode_header(bytes.clamped_view(end~).to_owned()))
-  decoded.text().char_length()
+  // At the byte cap, validate the available bytes of a split scalar too.
+  // Streaming decode buffers a valid partial scalar but rejects malformed ones.
+  let partial = end > bytes.length() && !eof
+  let decoded = unpack(
+    node_decode_header(bytes.clamped_view(end~).to_owned(), partial),
+  )
+  decoded.text().char_length() + (if partial { 1 } else { 0 })
 }
 
 ///|
@@ -164,7 +191,7 @@ fn header_error_message(
       "NUL in the CSV header at position \{header_character_position(bytes, position, eof~)}"
     @drift.UnclosedQuote => {
       // The open quoted field makes all bytes up to EOF part of the header.
-      ignore(unpack(node_decode_header(bytes)))
+      ignore(unpack(node_decode_header(bytes, false)))
       error.description()
     }
     _ => error.description()
@@ -215,7 +242,7 @@ fn read_header(
       raise CliError("CSV header exceeds 65536 bytes")
     }
     let bytes = text[:length + skipped].to_owned()
-    let header = unpack(node_decode_header(bytes)).text()
+    let header = unpack(node_decode_header(bytes, false)).text()
     @drift.parse_header(header, delimiter) catch {
       error => raise CliError(error.description())
     }
@@ -240,7 +267,10 @@ fn read_contract(path : String) -> @drift.Contract raise {
     @drift.parse_contract(prefix.text())
   } catch {
     CliError(message) | @drift.InvalidContract(message) =>
-      raise CliError("Contract \{path_label}: \{message}")
-    error => raise CliError("Contract \{path_label}: \{error.to_string()}")
+      raise CliError("Contract \{path_label}: \{diagnostic_detail(message)}")
+    error =>
+      raise CliError(
+        "Contract \{path_label}: \{diagnostic_detail(error.to_string())}",
+      )
   }
 }

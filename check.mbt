@@ -55,7 +55,7 @@ pub fn check_header(
     issues.push({ code: "empty_header", name: "", indices: [], blocking: true, })
   }
   for index, name in header {
-    if name.trim().is_empty() {
+    if is_blank_name(name) {
       issues.push({
         code: "blank_header",
         name,

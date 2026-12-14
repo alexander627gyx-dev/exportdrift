@@ -53,6 +53,21 @@ test "duplicate and blank columns fail even if extras are allowed" {
 }
 
 ///|
+test "blank extras block import without trimming real names" {
+  let padded = "\u{3000}id\u{a0}"
+  let report = @exportdrift.check_header(import_contract(), [
+    "id", "amount", "\u{3000}\u{a0}", padded,
+  ])
+  assert_false(report.compatible)
+  assert_eq(report.issues.map(fn(issue) { issue.code }), [
+    "blank_header", "extra_column",
+  ])
+  assert_eq(report.issues[0].indices, [2])
+  assert_eq(report.issues[1].name, padded)
+  assert_eq(report.mapping[0].index, 0)
+}
+
+///|
 test "empty headers fail even when every declared column is optional" {
   let contract = {
     ..import_contract(),

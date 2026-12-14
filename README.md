@@ -7,6 +7,7 @@ ExportDrift 是一个 MoonBit 库和命令行工具，在定期导入 CSV 前检
 安装 [MoonBit 工具链](https://www.moonbitlang.com/download)（`moonc` 1.0.0-rc1 或更新版）和 Node.js 22.4+，然后从仓库根目录运行：
 
 ```sh
+node --test scripts/check-version.test.mjs
 node scripts/check-version.mjs
 moon check --target js
 moon build --target js
@@ -40,9 +41,13 @@ moon run --target js cmd/exportdrift -- check examples/payments-contract.json ex
 
 ## 契约格式
 
-版本 1 包含 `version`、`delimiter`、`columns`、`allow_extra` 和 `enforce_order`。每列包含 `name`、`aliases`、`required`。`version` 的数值必须精确等于 `1`。CLI 和库均允许契约 JSON 开头带一个 UTF-8 BOM。JSON 字段、规范名和别名不能重复。匹配区分大小写并保留空格，别名要显式声明。
+版本 1 包含 `version`、`delimiter`、`columns`、`allow_extra` 和 `enforce_order`。每列包含 `name`、`aliases`、`required`。`version` 的数值必须精确等于 `1`，例如 `1.00` 和 `10e-1` 均可，`1.0000000000000001` 会被拒绝。CLI 和库均允许契约 JSON 开头带一个 UTF-8 BOM。JSON 字段、规范名和别名不能重复。匹配区分大小写并保留空格，别名要显式声明。
 
 `enforce_order` 只检查已匹配字段的相对顺序。允许的额外列可以插在中间，可选列可以缺席。空表头、空白列名、包含 NUL 的列名、重名和多列争用同一字段都会使检查失败。
+
+空字符串和仅由 Unicode 空白字符组成的名称（包括全角空格和不换行空格）不能用作列名或别名，允许额外列时也一样。有效名称两端的空格保留并参与匹配。终端报告和错误消息会转义 Unicode 行分隔符、段落分隔符、C1 控制符和双向文本控制符。`snapshot` 和 `check --json` 保留原始名称。
+
+如果契约错误或生成快照时的列名错误详情超过 512 个 Unicode 字符，CLI 会保留前 384 个和后 128 个字符，中间标记为 `[truncated]`。文件路径单独显示。此限制不影响 JSON 报告或正常的检查结果。
 
 ## 从 Mooncakes 安装库
 
@@ -74,7 +79,9 @@ fn validate_export(contract_json : String, csv : String) -> @drift.Report raise 
 
 ## 验证和发布
 
-GitHub Actions 检查编译器版本、构建 CLI、运行单测以及 16,000 列宽表头等回归测试。同一个 JavaScript 构建产物会在 Node.js 22 和 24 上运行，成功后可从 CI 的 `exportdrift-mooncakes` 附件下载打包结果。Mooncakes 发布流程在上传前复用同一套构建、测试与打包检查。
+GitHub Actions 检查编译器版本、构建 CLI、运行单测以及 16,000 列宽表头等回归测试。同一个 JavaScript 构建产物会在 Node.js 22 和 24 上运行。CI 还会将 Mooncakes ZIP 解包到临时目录，确认 README 和许可证存在，再使用包内源码重新构建并运行 CLI 示例。通过后可从 CI 的 `exportdrift-mooncakes` 附件下载打包结果。Mooncakes 发布流程在上传前复用这套验证。
+
+本地先运行 `moon info --target js` 生成接口文件，再运行 `moon package`。将生成的 ZIP 路径传给 `node scripts/check-package.mjs` 即可复现解包验证。Windows 使用系统 `tar.exe`，其他系统使用 `unzip`。脚本在构建前检查解包后的文件清单，并将源码、测试、示例、文档和两个生成的接口文件与本地项目逐字节比较。增删发布文件时请同步更新脚本中的 `expected` 清单。
 
 ## 开源与参考
 

@@ -22,16 +22,22 @@ test "parse a contract with a single leading byte order mark" {
 }
 
 ///|
+fn versioned_contract(version : String) -> String {
+  "{\"version\":\{version},\"delimiter\":\"comma\",\"columns\":[{\"name\":\"id\",\"aliases\":[],\"required\":true}],\"allow_extra\":false,\"enforce_order\":true}"
+}
+
+///|
 test "version 1 accepts equivalent JSON numbers without accepting rounding" {
-  let input = fn(version : String) {
-    "{\"version\":\{version},\"delimiter\":\"comma\",\"columns\":[{\"name\":\"id\",\"aliases\":[],\"required\":true}],\"allow_extra\":false,\"enforce_order\":true}"
-  }
-  for version in ["1", "1.00", "10e-1", "0.01E+2"] {
-    assert_eq(@exportdrift.parse_contract(input(version)).version, 1)
+  for
+    version in [
+      "1", "1.00", "10e-1", "0.01E+2", "100.00E-0002", "0.10e+0001", "1e-000",
+    ] {
+    let contract = @exportdrift.parse_contract(versioned_contract(version))
+    assert_eq(contract.version, 1)
   }
   for version in ["1.0000000000000001", "0.99999999999999999"] {
     let rejected = try {
-      ignore(@exportdrift.parse_contract(input(version)))
+      ignore(@exportdrift.parse_contract(versioned_contract(version)))
       false
     } catch {
       @exportdrift.InvalidContract(message) =>
@@ -40,6 +46,19 @@ test "version 1 accepts equivalent JSON numbers without accepting rounding" {
     }
     assert_true(rejected)
   }
+}
+
+///|
+test "version stays exact beyond the floating point parser's exponent cap" {
+  let zeros = "0".repeat(99999)
+  // These values are exactly 10 and 1 respectively, despite similar prefixes.
+  let ten = versioned_contract("0.\{zeros}1e100001")
+  let one = versioned_contract("0.\{zeros}01e100001")
+  assert_true(
+    (Ok(@exportdrift.parse_contract(ten)) catch { e => Err(e) })
+    is Err(@exportdrift.InvalidContract(_)),
+  )
+  assert_eq(@exportdrift.parse_contract(one).version, 1)
 }
 
 ///|
@@ -58,6 +77,27 @@ test "blank names and duplicate sample columns cannot form a contract" {
     (Ok(@exportdrift.snapshot_header([], Comma)) catch { e => Err(e) })
     is Err(_),
   )
+}
+
+///|
+test "Unicode whitespace alone cannot name a column or alias" {
+  let original = @exportdrift.snapshot_header(["id"], Comma)
+  for blank in ["\u{3000}", "\u{a0}", "\u{b}", " \t\u{2003}\u{2028}"] {
+    assert_true(
+      (Ok(@exportdrift.snapshot_header([blank], Comma)) catch { e => Err(e) })
+      is Err(InvalidContract(_)),
+    )
+    let contract = {
+      ..original,
+      columns: [{ ..original.columns[0], aliases: [blank], }],
+    }
+    assert_true(
+      (Ok(@exportdrift.parse_contract(contract.to_json().stringify())) catch {
+        e => Err(e)
+      })
+      is Err(@exportdrift.InvalidContract(_)),
+    )
+  }
 }
 
 ///|

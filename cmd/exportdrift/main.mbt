@@ -27,7 +27,9 @@ fn write_snapshot(path : String, delimiter : @drift.Delimiter) -> Int32 raise {
   let header = read_header(path, delimiter)
   let contract = @drift.snapshot_header(header, delimiter) catch {
     @drift.InvalidContract(message) =>
-      raise CliError("CSV \{Json(path).stringify()}: \{message}")
+      raise CliError(
+        "CSV \{Json(path).stringify()}: \{diagnostic_detail(message)}",
+      )
   }
   stdout(contract.to_json().stringify(indent=2))
   0
@@ -84,7 +86,7 @@ fn print_report(report : @drift.Report) -> Unit {
     }
     // Batch adjacent lines so wide reports do not queue one write per issue.
     if lines == 256 {
-      stdout(batch.to_string())
+      stdout(terminal_text(batch.to_string()))
       batch.reset()
       lines = 0
     } else {
@@ -93,7 +95,7 @@ fn print_report(report : @drift.Report) -> Unit {
     batch.write_string("\{level} [\{issue.code}] \{detail}")
     lines += 1
   }
-  stdout(batch.to_string())
+  stdout(terminal_text(batch.to_string()))
 }
 
 ///|
