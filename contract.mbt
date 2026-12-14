@@ -92,13 +92,25 @@ fn register_name(
 }
 
 ///|
-fn Contract::index_contract(
-  self : Contract,
-) -> Map[String, Int32] raise ContractError {
+/// A validated contract and its name index for checking multiple exports.
+/// The parsed columns stay private so the index cannot become stale.
+struct PreparedContract {
+  contract : Contract
+  delimiter : Delimiter
+  owners : Map[String, Int32]
+}
+
+///|
+pub fn PreparedContract::separator(self : PreparedContract) -> Delimiter {
+  self.delimiter
+}
+
+///|
+fn Contract::prepare(self : Contract) -> PreparedContract raise ContractError {
   if self.version != 1 {
     raise InvalidContract("only contract version 1 is supported")
   }
-  ignore(self.separator())
+  let delimiter = self.separator()
   if self.columns.is_empty() {
     raise InvalidContract("a contract must declare at least one column")
   }
@@ -109,12 +121,12 @@ fn Contract::index_contract(
       register_name(owners, alternate, index)
     }
   }
-  owners
+  { contract: self, delimiter, owners, }
 }
 
 ///|
 pub fn Contract::validate(self : Contract) -> Unit raise ContractError {
-  ignore(self.index_contract())
+  ignore(self.prepare())
 }
 
 ///|
@@ -158,6 +170,12 @@ fn version_is_one(number : String) -> Bool {
 /// Decode and validate a JSON contract with an optional leading BOM.
 /// Duplicate object keys are rejected.
 pub fn parse_contract(input : String) -> Contract raise {
+  PreparedContract::parse(input).contract
+}
+
+///|
+/// Parse and validate once. Reuse the returned index across header checks.
+pub fn PreparedContract::parse(input : String) -> PreparedContract raise {
   let content = if input.has_prefix("\u{feff}") { input[1:] } else { input[:] }
   let json = @json.parse(
     content,
@@ -175,8 +193,7 @@ pub fn parse_contract(input : String) -> Contract raise {
     }
   }
   let contract : Contract = @json.from_json(json)
-  contract.validate()
-  contract
+  contract.prepare()
 }
 
 ///|

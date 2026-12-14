@@ -13,11 +13,12 @@ const expected = new Set([
   'LICENSE', 'README.md', 'moon.mod', 'moon.pkg', 'pkg.generated.mbti',
   'check.mbt', 'check_test.mbt', 'contract.mbt', 'contract_test.mbt',
   'header.mbt', 'header_test.mbt',
-  'cmd/exportdrift/io.mbt', 'cmd/exportdrift/main.mbt',
+  'cmd/exportdrift/io.mbt', 'cmd/exportdrift/main.mbt', 'cmd/exportdrift/cli_wbtest.mbt',
   'cmd/exportdrift/moon.pkg', 'cmd/exportdrift/pkg.generated.mbti',
   'examples/payments-baseline.csv', 'examples/payments-broken.csv',
   'examples/payments-contract.json', 'examples/payments-renamed.csv',
-  'scripts/check-package.mjs', 'scripts/check-version.mjs',
+  'examples/batch/main.mbt', 'examples/batch/moon.pkg', 'examples/batch/pkg.generated.mbti',
+  'scripts/check-package.mjs', 'scripts/check-version.mjs', 'scripts/compiler.mjs',
   'scripts/check-version.test.mjs', 'scripts/smoke.mjs',
 ]);
 
@@ -67,6 +68,8 @@ try {
   if (expected.size) throw Error('Missing Mooncakes archive files: ' + [...expected].join(', '));
   run('moon', ['check', '--target', 'js', '--deny-warn']);
   run('moon', ['build', '--target', 'js']);
+  run('moon', ['test', '--target', 'js', '--deny-warn']);
+  run('moon', ['run', '--target', 'js', 'examples/batch']);
   run(process.execPath, ['scripts/smoke.mjs', '_build/js/debug/build/cmd/exportdrift/exportdrift.js']);
   console.log('Extracted Mooncakes archive passed the build and CLI checks.');
 } finally {

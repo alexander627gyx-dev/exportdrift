@@ -1,0 +1,494 @@
+///|
+priv struct Output {
+  status : Int32
+  stdout : String
+  stderr : String
+}
+
+///|
+// Normal moon test runs the command in process for coverage. The smoke runner
+// supplies a compiled CLI and an explicit Node runtime for end-to-end checks.
+extern "js" fn capture(
+  argv : String,
+  invoke : () -> Int32,
+  result : (Int32, String, String) -> Output,
+) -> Output =
+  #| (argv, local, result) => {
+  #|   const cli = process.env.EXPORTDRIFT_CLI;
+  #|   if (cli) {
+  #|     const child = process.getBuiltinModule("node:child_process").spawnSync(
+  #|       process.env.EXPORTDRIFT_NODE || process.execPath, [cli, ...JSON.parse(argv)],
+  #|       { encoding: "utf8", timeout: 120000, maxBuffer: 4194304 });
+  #|     if (child.error) throw child.error;
+  #|     if (child.status === null) throw Error(child.signal);
+  #|     return result(child.status, child.stdout, child.stderr);
+  #|   }
+  #|   const out = process.stdout.write, err = process.stderr.write;
+  #|   let stdout = "", stderr = "";
+  #|   try {
+  #|     process.stdout.write = text => { stdout += text; return true; };
+  #|     process.stderr.write = text => { stderr += text; return true; };
+  #|     const status = local();
+  #|     return result(status, stdout, stderr);
+  #|   } finally {
+  #|     process.stdout.write = out;
+  #|     process.stderr.write = err;
+  #|   }
+  #| }
+
+///|
+fn command(args : Array[String], expected : Int32) -> Output raise {
+  let argv = ToJson::to_json(args).stringify()
+  let output = capture(argv, () => execute(argv), (status, stdout, stderr) => {
+    status,
+    stdout,
+    stderr,
+  })
+  assert_eq(output.status, expected, msg="\{argv} \{output.stderr}")
+  if expected == 2 {
+    assert_eq(output.stdout, "")
+    assert_false(output.stderr.is_empty())
+  } else {
+    assert_eq(output.stderr, "")
+  }
+  output
+}
+
+///|
+extern "js" fn create_workspace() -> String =
+  #| () => {
+  #|   const fs = process.getBuiltinModule("node:fs");
+  #|   const join = process.getBuiltinModule("node:path").join;
+  #|   const dir = fs.mkdtempSync(join(process.getBuiltinModule("node:os").tmpdir(), "exportdrift-"));
+  #|   process.once("exit", () => {
+  #|     for (const name of fs.readdirSync(dir)) fs.unlinkSync(join(dir, name));
+  #|     fs.rmdirSync(dir);
+  #|   });
+  #|   return dir;
+  #| }
+
+///|
+let workspace : String = create_workspace()
+
+///|
+extern "js" fn write_fixture(
+  dir : String,
+  name : String,
+  data : Bytes,
+) -> String =
+  #| (dir, name, data) => {
+  #|   const fs = process.getBuiltinModule("node:fs");
+  #|   const path = process.getBuiltinModule("node:path").join(dir, name);
+  #|   fs.writeFileSync(path, data);
+  #|   return path;
+  #| }
+
+///|
+fn temporary_file(name : String, data : Bytes) -> String {
+  write_fixture(workspace, name, data)
+}
+
+///|
+fn fixture(name : String, text : String) -> String {
+  temporary_file(name, @utf8.encode(text))
+}
+
+///|
+let baseline = "examples/payments-baseline.csv"
+
+///|
+let payments = "examples/payments-contract.json"
+
+///|
+fn snapshot(path : String) -> @drift.Contract raise {
+  @drift.parse_contract(command(["snapshot", path], 0).stdout)
+}
+
+///|
+fn invalid_csv(path : String) -> String raise {
+  let error = command(["snapshot", path], 2).stderr
+  let label = "CSV \{Json(path).stringify()}: "
+  assert_true(error.has_prefix(label))
+  assert_true(error.has_suffix("\n"))
+  let detail = error[label.length():error.length() - 1].to_owned()
+  assert_false(detail.contains_any(chars="\r\n"))
+  detail
+}
+
+///|
+fn invalid_contract(path : String) -> String raise {
+  let error = command(["check", path, baseline, "--json"], 2).stderr
+  assert_true(error.has_prefix("Contract \{Json(path).stringify()}: "))
+  error.trim_end().to_owned()
+}
+
+///|
+test "usage, help, missing files and invalid separators" {
+  let help = command(["--help"], 0)
+  assert_true(help.stdout.contains("Usage:"))
+  assert_eq(command(["-h"], 0).stdout, help.stdout)
+  let bad = command(["check", "--json"], 2)
+  assert_eq(bad.stderr, "Invalid arguments.\n" + help.stdout)
+  let missing = invalid_csv("examples/does-not-exist.csv")
+  assert_true(missing.contains("ENOENT") || missing.contains("no such file"))
+  ignore(invalid_csv("missing\nfixture.csv"))
+  let separator = command(["snapshot", baseline, "pipe"], 2)
+  assert_true(separator.stderr.contains("comma, semicolon, or tab"))
+  let example = snapshot(baseline)
+  assert_eq(example.version, 1)
+  assert_true(example.enforce_order)
+  assert_false(example.allow_extra)
+  assert_eq(example.columns.map(c => c.name), [
+    "transaction_id", "amount", "settled_at", "note",
+  ])
+}
+
+///|
+#derive(FromJson, Eq, Debug)
+priv struct ObservedBinding {
+  name : String
+  observed : String
+  index : Int32
+}
+
+///|
+#derive(FromJson)
+priv struct ObservedIssue {
+  code : String
+  name : String
+  indices : Array[Int32]
+  blocking : Bool
+}
+
+///|
+#derive(FromJson)
+priv struct ObservedReport {
+  compatible : Bool
+  mapping : Array[ObservedBinding]
+  issues : Array[ObservedIssue]
+}
+
+///|
+fn check_json(
+  contract : String,
+  csv : String,
+  expected : Int32,
+) -> ObservedReport raise {
+  let output = command(["check", contract, csv, "--json"], expected)
+  let report : ObservedReport = @json.from_json(
+    @json.parse(output.stdout, reject_duplicate_keys=true),
+  )
+  assert_eq(report.compatible, expected == 0)
+  assert_eq(report.issues.any(issue => issue.blocking), expected == 1)
+  report
+}
+
+///|
+test "payment fixtures map renamed fields and block competing aliases" {
+  let good = check_json(payments, "examples/payments-renamed.csv", 0)
+  assert_eq(good.mapping, [
+    { name: "transaction_id", observed: "交易编号", index: 1, },
+    { name: "amount", observed: "Amount, CNY", index: 0, },
+    { name: "settled_at", observed: "入账日期", index: 2, },
+  ])
+  assert_eq(good.issues.map(i => i.code), [
+    "extra_column", "alias_used", "alias_used", "alias_used", "order_changed",
+  ])
+  let csv = "examples/payments-broken.csv"
+  let bad = check_json(payments, csv, 1)
+  assert_eq(bad.issues.map(i => i.code), [
+    "ambiguous_column", "missing_required",
+  ])
+  assert_eq(bad.issues[0].indices, [0, 1])
+  let human = command(["check", payments, csv], 1).stdout
+  assert_true(human.has_prefix("Incompatible header\n"))
+  assert_true(human.contains("missing required column \"amount\""))
+}
+
+///|
+test "16,000 columns survive snapshot, JSON mapping and terminal batching" {
+  let names = Array::makei(16000, i => i.to_string(radix=36).pad_start(3, '0'))
+  let csv = fixture("wide.csv", names.join(",") + "\n")
+  let contract = fixture("wide.json", command(["snapshot", csv], 0).stdout)
+  let report = check_json(contract, csv, 0)
+  assert_eq(report.mapping.length(), names.length())
+  assert_true(report.issues.is_empty())
+  for index, column in report.mapping {
+    assert_eq(column.index, index)
+    assert_eq(column.observed, names[index])
+    assert_eq(column.name, names[index])
+  }
+  let lines = command(["check", payments, csv], 1).stdout.split("\n").to_array()
+  assert_eq(lines[0], "Incompatible header")
+  for position in [1, 255, 256, 257, names.length()] {
+    let label = Json(names[position - 1]).stringify()
+    assert_eq(
+      lines[position].to_owned(),
+      "INFO [extra_column] unexpected name \{label} at input column [\{position}]",
+    )
+  }
+  assert_true(lines[lines.length() - 1].is_empty())
+}
+
+///|
+test "invalid encoding takes precedence over quote errors at read and size boundaries" {
+  let cases : Array[(String, Bytes)] = [
+    ("", b"\xff\n"),
+    ("\"金额\"", b"\xff\n"),
+    ("\"金额\"", b"\xe2\x28\xa1\n"),
+    ("\"金额\"", b"\xf0\x9f"),
+    ("\"金额", b"\xff\n"),
+    ("\"a\n" + "x".repeat(4090) + "\"", b"\xf0\x9f"),
+    ("\"" + "x".repeat(65532) + "\"", b"\xf0\x28\x80\x80"),
+    ("\"" + "x".repeat(65532) + "\"", b"\xf0\x9f\n"),
+    ("\"" + "x".repeat(65533) + "\"", b"\xe2\r\n"),
+  ]
+  for index, pair in cases {
+    let (prefix, tail) = pair
+    let path = temporary_file(
+      "encoding-\{index}.csv",
+      @utf8.encode(prefix) + tail,
+    )
+    assert_eq(invalid_csv(path), "invalid UTF-8")
+  }
+}
+
+///|
+test "diagnostics count Unicode scalars and escape quoted line breaks" {
+  for
+    index, pair in [
+      ("交易🧾\"编号\n", "unexpected quote at position 4"),
+      (
+        "\u{feff}\"金额\"🧾\n", "unexpected text after a closing quote at position 5",
+      ),
+      ("\"" + "x".repeat(65532) + "\"🧾\n", "closing quote at position 65535"),
+      ("中🧾\u{0}文\n", "NUL in the CSV header at position 3"),
+      ("id,,amount\n", "must not be blank (column 2)"),
+      ("id,\u{3000}\u{a0}\n", "must not be blank (column 2)"),
+      (
+        "\"first\nsecond\",\"first\nsecond\"\n", "\"first\\nsecond\" (column 2, first declared in column 1)",
+      ),
+      ("\"open", "unclosed quote"),
+      ("\r\nid", "empty"),
+    ] {
+    let (csv, expected) = pair
+    let detail = invalid_csv(fixture("bad-\{index}.csv", csv))
+    assert_true(detail.contains(expected), msg=detail)
+  }
+}
+
+///|
+test "escape terminal control characters without altering JSON names" {
+  let controls = "note\u{85}\u{9b}31m\u{2028}\u{2029}\u{202e}尾"
+  let escaped = "note\\u0085\\u009b31m\\u2028\\u2029\\u202e尾"
+  let csv = fixture(
+    "controls.csv",
+    "transaction_id,amount,settled_at,\{controls}\n",
+  )
+  let human = command(["check", payments, csv], 0)
+  assert_eq(
+    human.stdout,
+    "Compatible header\nINFO [extra_column] unexpected name \"\{escaped}\" at input column [4]\n",
+  )
+  assert_eq(check_json(payments, csv, 0).issues[0].name, controls)
+  assert_eq(snapshot(csv).columns[3].name, controls)
+  let duplicate = invalid_csv(
+    fixture("repeated.csv", "\{controls},\{controls}"),
+  )
+  assert_true(duplicate.contains(escaped))
+  assert_false(
+    duplicate.contains_any(chars="\u{85}\u{9b}\u{2028}\u{2029}\u{202e}"),
+  )
+}
+
+///|
+test "the 64 KiB limit includes BOM and quoted newlines but excludes record terminators" {
+  let full = "\u{feff}" + "x".repeat(65529) + "🧾"
+  assert_eq(@utf8.encode(full).length(), 65536)
+  let eof = snapshot(fixture("eof.csv", full))
+  assert_eq(eof.columns[0].name, full[1:].to_owned())
+  for ending in ["\n", "\r", "\r\n"] {
+    assert_eq(snapshot(fixture("limit.csv", full + ending)), eof)
+  }
+  for
+    csv in [
+      full + "x\n",
+      full + "\"\n",
+      full + "\u{0}\n",
+      "\"" + "x".repeat(65536),
+      "\"" + "x".repeat(65535) + "\n\"\n",
+    ] {
+    assert_eq(
+      invalid_csv(fixture("over.csv", csv)),
+      "CSV header exceeds 65536 bytes",
+    )
+  }
+}
+
+///|
+test "split UTF-8 and escaped quotes do not expose invalid body bytes" {
+  let name = "start\r\n" + "x".repeat(4086) + "🧾\"end"
+  let quoted = name.replace_all(old="\"", new="\"\"")
+  let csv = temporary_file(
+    "chunk.csv",
+    @utf8.encode("\"\{quoted}\",amount\r\n") + Bytes::make(8192, 0xff),
+  )
+  assert_eq(snapshot(csv).columns.map(c => c.name), [name, "amount"])
+  for pair in [("semicolon", ";"), ("tab", "\t"), ("comma", ",")] {
+    let (mode, sep) = pair
+    let data = @utf8.encode("\u{feff}\"id\"\{sep}\"备注\r\n跨行\"\r\n") +
+      b"\xff\n"
+    let path = temporary_file("body.csv", data)
+    let contract = @drift.parse_contract(
+      command(["snapshot", path, mode], 0).stdout,
+    )
+    assert_eq(contract.delimiter, mode)
+    assert_eq(contract.columns.map(c => c.name), ["id", "备注\r\n跨行"])
+  }
+}
+
+///|
+test "contract byte limit accepts one UTF-8 BOM and rejects overflow or invalid encoding" {
+  let json = snapshot(baseline).to_json().stringify()
+  let text = "\u{feff}" +
+    json.replace(old="{", new="{\"description\":\"月度对账🧾\",")
+  let full = @utf8.encode(text)
+  let exact = full + Bytes::make(4 * 1024 * 1024 - full.length(), 0x20)
+  let path = temporary_file("exact.json", exact)
+  assert_eq(command(["check", path, baseline], 0).stdout, "Compatible header\n")
+  let overflow = temporary_file("overflow.json", exact + b" ")
+  assert_true(invalid_contract(overflow).has_suffix("contract exceeds 4 MiB"))
+  let malformed = temporary_file("malformed.json", b"\xff")
+  assert_true(invalid_contract(malformed).has_suffix("invalid UTF-8"))
+  ignore(invalid_contract(fixture("two-boms.json", "\u{feff}" + text)))
+}
+
+///|
+test "unsupported versions and duplicate JSON fields are input errors" {
+  let json = snapshot(baseline).to_json().stringify()
+  for
+    pair in [
+      ("\"version\":2", "only contract version 1 is supported"),
+      ("\"version\":1.5", "expected integer"),
+      ("\"version\":2,\"version\":1", "Duplicate key \"version\""),
+    ] {
+    let (replacement, expected) = pair
+    let changed = json.replace(old="\"version\":1", new=replacement)
+    let detail = invalid_contract(fixture("invalid.json", changed))
+    assert_true(detail.contains(expected), msg=detail)
+  }
+  let duplicate = json.replace(
+    old="\"required\":true",
+    new="\"required\":false,\"required\":true",
+  )
+  assert_true(
+    invalid_contract(fixture("duplicate.json", duplicate)).contains(
+      "Duplicate key \"required\"",
+    ),
+  )
+}
+
+///|
+test "long diagnostics keep the error and location without splitting a surrogate pair" {
+  let huge = "🧾".repeat(4096)
+  let csv = invalid_csv(fixture("duplicate.csv", "\{huge},\{huge}"))
+  assert_true(csv.contains("[truncated]"))
+  assert_true(csv.has_suffix("first declared in column 1)"))
+  assert_false(csv.contains("\u{fffd}"))
+  assert_true(@utf8.encode(csv).length() < 4096)
+  let sample = snapshot(baseline)
+  let bad_delimiter = { ..sample, delimiter: huge, }
+  let bad_alias = {
+    ..sample,
+    columns: [{ ..sample.columns[0], aliases: [huge, huge], }],
+  }
+  for
+    item in [
+      (bad_delimiter.to_json().stringify(), "unsupported delimiter", "🧾\""),
+      (
+        bad_alias.to_json().stringify(),
+        "declared more than once",
+        "first declared in column 1)",
+      ),
+      ("{\"\{huge}\":1,\"\{huge}\":2}", "Duplicate key", "at line 1, column"),
+    ] {
+    let (json, start, finish) = item
+    let message = invalid_contract(fixture("long.json", json))
+    assert_true(@utf8.encode(message).length() < 4096)
+    assert_true(message.contains(start))
+    assert_true(message.contains("[truncated]"))
+    assert_true(message.contains(finish))
+    assert_false(message.contains("\u{fffd}"))
+  }
+}
+
+///|
+// Simulate a stale size hint and two short reads within one logical record.
+// Restore both methods before any other test or the runner performs I/O.
+extern "js" fn with_short_reads(invoke : () -> Unit) -> Int32 =
+  #| invoke => {
+  #|   const fs = process.getBuiltinModule("node:fs");
+  #|   const { fstatSync, readSync } = fs;
+  #|   let reads = 0;
+  #|   try {
+  #|     fs.fstatSync = fd => Object.assign(fstatSync(fd), { size: 3 });
+  #|     fs.readSync = (fd, buf, offset, length, pos) => {
+  #|       if (++reads > 2) throw Error("read past header");
+  #|       return readSync(fd, buf, offset, Math.min(length, 4), pos);
+  #|     };
+  #|     invoke();
+  #|     return reads;
+  #|   } finally {
+  #|     fs.fstatSync = fstatSync;
+  #|     fs.readSync = readSync;
+  #|   }
+  #| }
+
+///|
+test "stop reading at the first full record even on a short read" {
+  let path = fixture("short.csv", "\"a\nb\",c\nbody")
+  let mut fields = []
+  let reads = with_short_reads(() => {
+    fields = try! read_header(path, @drift.Comma)
+  })
+  assert_eq(reads, 2)
+  assert_eq(fields, ["a\nb", "c"])
+}
+
+///|
+test "human diagnostics use one-based positions for aliases, order and duplicates" {
+  let renamed = command(["check", payments, "examples/payments-renamed.csv"], 0)
+  assert_true(
+    renamed.stdout.contains(
+      "INFO [alias_used] input column [2] binds to \"transaction_id\"",
+    ),
+  )
+  assert_true(renamed.stdout.contains("INFO [order_changed] input columns [1]"))
+  let csv = fixture("bad-extra.csv", "transaction_id,amount, ,amount\n")
+  let result = command(["check", payments, csv], 1)
+  assert_true(
+    result.stdout.contains(
+      "ERROR [blank_header] blank name at input columns [3]",
+    ),
+  )
+  assert_true(
+    result.stdout.contains(
+      "ERROR [duplicate_header] repeated name \"amount\" at input columns [2,4]",
+    ),
+  )
+  assert_true(
+    result.stdout.contains("ERROR [ambiguous_column] input columns [2,4]"),
+  )
+  let json = check_json(payments, csv, 1)
+  assert_eq(json.issues[0].indices, [2])
+  assert_eq(json.issues[1].indices, [1, 3])
+}
+
+///|
+test "a two-byte UTF-8 character after the closing quote is a single position" {
+  let csv = fixture("two-byte.csv", "\"🧾\"é\n")
+  assert_eq(
+    invalid_csv(csv),
+    "unexpected text after a closing quote at position 4",
+  )
+}

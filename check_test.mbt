@@ -14,6 +14,97 @@ fn import_contract() -> @exportdrift.Contract {
 }
 
 ///|
+test "prepared contracts reuse the index without retaining previous matches" {
+  let source = { ..import_contract(), delimiter: "tab", enforce_order: true, }
+  let prepared = @exportdrift.PreparedContract::parse(
+    "\u{feff}" + source.to_json().stringify(),
+  )
+  assert_eq(prepared.separator(), Tab)
+  for
+    header in [
+      ["id", "amount", "note"],
+      ["Record ID", "id", "id"],
+      ["Total", "记录编号", "other"],
+      [],
+      ["记录编号", "Total"],
+    ] {
+    let expected = @exportdrift.check_header(source, header)
+    let actual = prepared.check_header(header)
+    assert_eq(actual.to_json().stringify(), expected.to_json().stringify())
+    // Callers own their reports. Editing one cannot alter subsequent checks.
+    actual.mapping.clear()
+    actual.issues.clear()
+  }
+  assert_true(prepared.check_header(["id", "Total"]).compatible)
+}
+
+///|
+test "ordinary contract checks still validate edits to alias arrays" {
+  let source = import_contract()
+  let prepared = @exportdrift.PreparedContract::parse(
+    source.to_json().stringify(),
+  )
+  source.columns[0].aliases.push("amount")
+  let bad = Ok(@exportdrift.check_header(source, ["id", "amount"])) catch {
+    e => Err(e)
+  }
+  assert_true(bad is Err(InvalidContract(_)))
+  assert_true(prepared.check_header(["id", "amount"]).compatible)
+  let invalid = Ok(
+    @exportdrift.PreparedContract::parse(source.to_json().stringify()),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(invalid is Err(@exportdrift.InvalidContract(_)))
+}
+
+///|
+test "every field permutation maps by name and only strict order blocks reordering" {
+  let source = import_contract()
+  let canonical = ["id", "amount", "note"]
+  let observed = ["Record ID", "Total", "note"]
+  for enforce in [true, false] {
+    let contract = { ..source, enforce_order: enforce, }
+    let prepared = @exportdrift.PreparedContract::parse(
+      contract.to_json().stringify(),
+    )
+    for
+      order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+        [0, 1],
+        [1, 0],
+      ] {
+      let header = ["metadata"]
+      for id in order {
+        header.push(observed[id])
+        header.push("extra-\{id}")
+      }
+      let report = prepared.check_header(header)
+      let ordered = order == [0, 1] || order == [0, 1, 2]
+      assert_eq(report.compatible, !enforce || ordered)
+      assert_eq(report.mapping.length(), order.length())
+      for position, id in order {
+        let binding = report.mapping[id]
+        assert_eq(binding.name, canonical[id])
+        assert_eq(binding.index, position * 2 + 1)
+        assert_eq(header[binding.index], observed[id])
+      }
+      let changes = report.issues.filter(issue => issue.code == "order_changed")
+      assert_eq(changes.is_empty(), ordered)
+      if !ordered {
+        assert_eq(changes.length(), 1)
+        assert_eq(changes[0].blocking, enforce)
+      }
+    }
+  }
+}
+
+///|
 test "allowed aliases bind to canonical columns; optional fields may be absent" {
   let report = @exportdrift.check_header(import_contract(), [
     "记录编号", "Total", "Currency",

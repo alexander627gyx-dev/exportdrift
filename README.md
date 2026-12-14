@@ -2,18 +2,46 @@
 
 ExportDrift 是一个 MoonBit 库和命令行工具，在定期导入 CSV 前检查表头。它能按明确声明的别名识别合法改名，发现缺列、重名、额外列、顺序变更和多列争用同一字段，并给出下游可用的列位置映射。比如银行导出文件同时包含「交易编号」和 `Payment ID`，而两个名字都映射到同一个规范字段时，它会阻止导入脚本从两列中随意取一个。
 
-## 运行命令行工具
+## 快速开始
 
-安装 [MoonBit 工具链](https://www.moonbitlang.com/download)（`moonc` 1.0.0-rc1 或更新版）和 Node.js 22.4+，然后从仓库根目录运行：
+安装 [MoonBit 工具链](https://www.moonbitlang.com/download)（`moonc` 1.0.0-rc1 或更新版）、Node.js 22.4+ 和 Git。以下命令下载源码并运行内置批量示例，无需安装 npm 依赖。
+
+```sh
+git clone https://github.com/alexander627gyx-dev/exportdrift.git
+cd exportdrift
+node scripts/check-version.mjs
+moon run --target js examples/batch
+```
+
+[批量示例](examples/batch/main.mbt) 依次检查原始表头、合法改名、别名冲突和缺列。输出的索引从 0 开始。
+
+```text
+baseline: import id=0, amount=1
+renamed: import id=1, amount=0
+ambiguous: skip ambiguous_column
+missing: skip missing_required
+```
+
+## 构建和测试
+
+在仓库根目录运行以下命令。最后一条命令还会启动实际 CLI 子进程，检查退出码、标准输出、标准错误和输出管道断开的行为。
 
 ```sh
 node --test scripts/check-version.test.mjs
-node scripts/check-version.mjs
-moon check --target js
+moon check --target js --deny-warn
 moon build --target js
-moon test --target js
+moon test --target js --deny-warn
 node scripts/smoke.mjs _build/js/debug/build/cmd/exportdrift/exportdrift.js
 ```
+
+如需复现 CI 的覆盖率报告，请使用包含 `moon_cove.wasm` 的完整工具链，运行以下命令。报告统计进程内测试命中的覆盖点，不包括额外子进程的执行情况。
+
+```sh
+moon test --target js --deny-warn --enable-coverage
+moon coverage report -f full_summary
+```
+
+## 使用 CLI
 
 用合成样例验证合法变更和应拦截的歧义：
 
@@ -54,7 +82,7 @@ moon run --target js cmd/exportdrift -- check examples/payments-contract.json ex
 在调用方的 MoonBit 项目根目录安装：
 
 ```sh
-moon add alexander627gyx-dev/exportdrift
+moon add alexander627gyx-dev/exportdrift@0.1.5
 ```
 
 在调用方的 `moon.pkg` 中导入：
@@ -77,6 +105,27 @@ fn validate_export(contract_json : String, csv : String) -> @drift.Report raise 
 
 `header.mbt` 解析首个逻辑记录，支持 UTF-8 BOM、带引号的分隔符、转义引号和列名内换行。`contract.mbt` 校验契约，`check.mbt` 判断兼容性，`cmd/exportdrift` 提供本地文件和命令行适配。CLI 分段读取 CSV，找到首个完整逻辑记录后停止。CSV 表头上限为 64 KiB，包含 BOM 和引号内的换行，记录末尾的换行符另计。契约 JSON 上限为 4 MiB。数据类型、行内容及业务规则由下游导入流程检查。
 
+### 用同一份契约检查多份 CSV
+
+从 0.1.5 开始，可以用 `PreparedContract` 在批量导入前解析一次契约，复用规范名和别名索引。每次检查都会生成独立的报告。需要修改列或别名时，仍可使用上面的 `parse_contract` 和 `check_header`，后者会校验修改后的契约。
+
+```moonbit
+fn validate_batch(
+  contract_json : String,
+  exports : Array[String],
+) -> Array[@drift.Report] raise {
+  let prepared = @drift.PreparedContract::parse(contract_json)
+  let reports = []
+  for csv in exports {
+    let header = @drift.parse_header(csv, prepared.separator())
+    reports.push(prepared.check_header(header))
+  }
+  reports
+}
+```
+
+CSV 语法错误的位置从 1 开始，按 Unicode 码点计数，跳过开头的 BOM。用于截取原文的 `header_length` 仍计入 BOM。比如带 BOM 的 `中🧾"` 在第 3 个字符处出现意外引号。
+
 ## 验证和发布
 
 GitHub Actions 检查编译器版本、构建 CLI、运行单测以及 16,000 列宽表头等回归测试。同一个 JavaScript 构建产物会在 Node.js 22 和 24 上运行。CI 还会将 Mooncakes ZIP 解包到临时目录，确认 README 和许可证存在，再使用包内源码重新构建并运行 CLI 示例。通过后可从 CI 的 `exportdrift-mooncakes` 附件下载打包结果。Mooncakes 发布流程在上传前复用这套验证。
@@ -85,4 +134,4 @@ GitHub Actions 检查编译器版本、构建 CLI、运行单测以及 16,000 �
 
 ## 开源与参考
 
-原始实现，采用 MIT 许可证。引号和转义规则参考 [RFC 4180](https://www.rfc-editor.org/rfc/rfc4180)，另外支持分号和制表符格式。仓库样例均为合成数据。
+原始实现，采用 [MIT 许可证](LICENSE)。引号和转义规则参考 [RFC 4180](https://www.rfc-editor.org/rfc/rfc4180)，另外支持分号和制表符格式。仓库样例均为合成数据。生产代码使用 MoonBit 标准库，文件读取与终端输出通过 JavaScript FFI 对接 Node.js 内置模块。

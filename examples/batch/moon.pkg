@@ -1,0 +1,5 @@
+import {
+  "alexander627gyx-dev/exportdrift" @drift,
+}
+
+pkgtype(kind: "executable")

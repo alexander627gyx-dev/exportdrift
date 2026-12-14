@@ -23,7 +23,11 @@ runs:
       shell: bash
       run: |
         moon build --target js
-        moon test --target js
+        moon test --target js --deny-warn --enable-coverage
+        moon coverage report -f full_summary
+    - name: Run the batch import example
+      shell: bash
+      run: moon run --target js examples/batch
     - name: Test the built CLI
       shell: bash
       run: node scripts/smoke.mjs _build/js/debug/build/cmd/exportdrift/exportdrift.js

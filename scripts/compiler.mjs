@@ -1,0 +1,25 @@
+// Accept an entire compiler version line, never a version embedded in a warning.
+const line = /^(?:moonc(?:[ \t]+version:?)?[ \t]+)?v?(\S+)(?:[ \t]+\([^()]+\))?$/;
+const version = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([\w.-]+))?(?:\+([\w.-]+))?$/;
+const valid = part => /^[a-zA-Z0-9-]+$/.test(part);
+
+export function supported({ status, stdout, stderr }) {
+  if (status !== 0) return false;
+  let release;
+  for (const text of (stdout + '\n' + stderr).split(/\r?\n/)) {
+    const token = line.exec(text.trim())?.[1];
+    if (!token) continue;
+    const match = version.exec(token);
+    if (!match) continue;
+    const [, major, minor, patch, pre, build] = match;
+    if (build && !build.split('.').every(valid)) return false;
+    if (pre && pre.split('.').some(part => !valid(part) || /^0\d+$/.test(part))) return false;
+    const current = token.split('+')[0];
+    if (release && release !== current) return false;
+    release = current;
+    if (major === '0') return false;
+    if (major === '1' && minor === '0' && patch === '0' &&
+        pre && !/^rc[.-]?[1-9]\d*(?:[.-].*)?$/.test(pre)) return false;
+  }
+  return Boolean(release);
+}

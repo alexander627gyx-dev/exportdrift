@@ -62,6 +62,16 @@ test "version stays exact beyond the floating point parser's exponent cap" {
 }
 
 ///|
+test "version rejects zero, negative numbers and large exponent shifts" {
+  for literal in ["0", "-0", "-1", "1e-1", "0e123", "10e+1", "1e99999999"] {
+    let result = Ok(@exportdrift.parse_contract(versioned_contract(literal))) catch {
+      e => Err(e)
+    }
+    assert_true(result is Err(_), msg=literal)
+  }
+}
+
+///|
 test "blank names and duplicate sample columns cannot form a contract" {
   assert_true(
     (Ok(@exportdrift.snapshot_header([" "], Comma)) catch { e => Err(e) })

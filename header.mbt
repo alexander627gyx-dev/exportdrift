@@ -22,6 +22,7 @@ pub fn Delimiter::character(self : Delimiter) -> Char {
 }
 
 ///|
+/// Positions count Unicode scalars from one, excluding the optional leading BOM.
 pub suberror HeaderError {
   EmptyHeader
   UnexpectedQuote(Int32)
@@ -62,11 +63,12 @@ fn scan_header(
 ) -> Int32 raise HeaderError {
   let mut state = Start
   let mut length = 0
+  let mut bom = 0
   let mut has_content = false
   let separator = delimiter.character()
   for ch in input {
-    if length == 0 && ch == '\u{feff}' {
-      length += 1
+    if length == 0 && bom == 0 && ch == '\u{feff}' {
+      bom = 1
       continue
     }
     if ch == '\u{0000}' {
@@ -80,7 +82,7 @@ fn scan_header(
       }
       guard has_content else { raise EmptyHeader }
       finish_field()
-      return length
+      return length + bom
     }
     has_content = true
     length += 1
@@ -116,7 +118,7 @@ fn scan_header(
     raise UnclosedQuote
   }
   finish_field()
-  length
+  length + bom
 }
 
 ///|
@@ -138,7 +140,8 @@ pub fn parse_header(
 }
 
 ///|
-/// Return the header's length in Unicode scalars, excluding the record terminator.
+/// Return the consumed length in Unicode scalars including any leading BOM
+/// and excluding the record terminator.
 /// Set eof=false for a bounded prefix that may have been cut off mid-record.
 pub fn header_length(
   input : String,

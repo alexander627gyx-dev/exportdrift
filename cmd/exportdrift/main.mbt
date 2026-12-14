@@ -43,7 +43,7 @@ fn check_files(
 ) -> Int32 raise {
   let contract = read_contract(contract_path)
   let header = read_header(path, contract.separator())
-  let report = @drift.check_header(contract, header)
+  let report = contract.check_header(header)
   if as_json {
     stdout(report.to_json().stringify(indent=2))
   } else {
@@ -128,10 +128,9 @@ fn run(args : Array[String]) -> Int32 raise {
 }
 
 ///|
-fn main {
-  watch_output_errors()
-  let code = try {
-    let args : Array[String] = @json.from_json(@json.parse(node_args()))
+fn execute(argv : String) -> Int32 {
+  try {
+    let args : Array[String] = @json.from_json(@json.parse(argv))
     run(args)
   } catch {
     CliError(message) | @drift.InvalidContract(message) => {
@@ -143,5 +142,10 @@ fn main {
       2
     }
   }
-  exit_with(code)
+}
+
+///|
+fn main {
+  watch_output_errors()
+  exit_with(execute(node_args()))
 }

@@ -45,7 +45,17 @@ pub fn check_header(
   contract : Contract,
   header : Array[String],
 ) -> Report raise ContractError {
-  let owners = contract.index_contract()
+  contract.prepare().check_header(header)
+}
+
+///|
+/// Check one header without rebuilding the validated name index.
+pub fn PreparedContract::check_header(
+  self : PreparedContract,
+  header : Array[String],
+) -> Report {
+  let contract = self.contract
+  let owners = self.owners
   let seen : Map[String, Int32] = Map([])
   // Most fields match at most once. Store lists only for ambiguous fields.
   let first_positions = FixedArray::make(contract.columns.length(), -1)

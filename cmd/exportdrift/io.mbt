@@ -72,29 +72,35 @@ extern "js" fn node_read_prefix(
   #|     const flags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
   #|     const fd = fs.openSync(path, flags);
   #|     try {
-  #|       if (!fs.fstatSync(fd).isFile()) throw Error("expected a regular file");
-  #|       const data = Buffer.alloc(limit + 1);
+  #|       const stat = fs.fstatSync(fd);
+  #|       if (!stat.isFile()) throw Error("expected a regular file");
+  #|       // File size is only an allocation hint. Read a sentinel byte to
+  #|       // distinguish EOF from a growing file or an over-limit input.
+  #|       let data = Buffer.alloc(Math.min(stat.size, limit) + 1);
   #|       const lf = 0x0a;
   #|       const cr = 0x0d;
   #|       let size = 0;
   #|       let eof = false;
-  #|       let checked = 0;
-  #|       let nextEnd = utf8 ? data.length : Math.min(4096, data.length);
-  #|       while (size < data.length) {
+  #|       while (size <= limit) {
+  #|         if (size === data.length) {
+  #|           const grown = Buffer.alloc(Math.min(limit + 1, Math.max(4096, size * 2)));
+  #|           data.copy(grown);
+  #|           data = grown;
+  #|         }
+  #|         const nextEnd = utf8 ? data.length : Math.min(Math.max(4096, size * 2), data.length);
   #|         const received = fs.readSync(fd, data, size, nextEnd - size, null);
   #|         if (received === 0) {
   #|           eof = true;
   #|           break;
   #|         }
   #|         size += received;
-  #|         if (!utf8 && size === nextEnd && size < data.length) {
-  #|           const chunk = data.subarray(checked, size);
+  #|         if (!utf8 && size <= limit) {
+  #|           // Even a short read may already contain the entire header.
+  #|           const chunk = data.subarray(size - received, size);
   #|           if (chunk.includes(lf) || chunk.includes(cr)) {
   #|             const text = data.toString("latin1", 0, size);
   #|             if (headerFinished(text)) return { text, eof: false, error: "" };
   #|           }
-  #|           checked = size;
-  #|           nextEnd = Math.min(nextEnd * 2, data.length);
   #|         }
   #|       }
   #|       if (!utf8) {
@@ -214,12 +220,13 @@ fn read_header(
 ) -> Array[String] raise CliError {
   try {
     let max_bytes = 65536
+    let mut completed = -1
     let prefix = unpack(
       node_read_prefix(path, max_bytes, false, bytes => {
         let skipped = csv_bom_length(bytes)
         let raw = bytes[skipped:].to_owned()
         try {
-          ignore(@drift.header_length(raw, delimiter, eof=false))
+          completed = @drift.header_length(raw, delimiter, eof=false)
           true
         } catch {
           @drift.IncompleteHeader => false
@@ -231,12 +238,16 @@ fn read_header(
     )
     let text = prefix.text()
     let skipped = csv_bom_length(text)
-    let raw = text[skipped:].to_owned()
-    let eof = prefix.eof()
-    let length = @drift.header_length(raw, delimiter, eof~) catch {
-      @drift.IncompleteHeader =>
-        raise CliError("CSV header exceeds 65536 bytes")
-      error => raise CliError(header_error_message(error, raw, eof~))
+    let length = if completed >= 0 {
+      completed
+    } else {
+      let raw = text[skipped:].to_owned()
+      let eof = prefix.eof()
+      @drift.header_length(raw, delimiter, eof~) catch {
+        @drift.IncompleteHeader =>
+          raise CliError("CSV header exceeds 65536 bytes")
+        error => raise CliError(header_error_message(error, raw, eof~))
+      }
     }
     if length + skipped > max_bytes {
       raise CliError("CSV header exceeds 65536 bytes")
@@ -253,7 +264,7 @@ fn read_header(
 }
 
 ///|
-fn read_contract(path : String) -> @drift.Contract raise {
+fn read_contract(path : String) -> @drift.PreparedContract raise {
   let path_label = Json(path).stringify()
   try {
     // A 64 KiB CSV header can expand beyond 1 MiB in a pretty-printed snapshot.
@@ -264,7 +275,7 @@ fn read_contract(path : String) -> @drift.Contract raise {
     if !prefix.eof() {
       raise CliError("contract exceeds \{max_mib} MiB")
     }
-    @drift.parse_contract(prefix.text())
+    @drift.PreparedContract::parse(prefix.text())
   } catch {
     CliError(message) | @drift.InvalidContract(message) =>
       raise CliError("Contract \{path_label}: \{diagnostic_detail(message)}")
