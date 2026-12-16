@@ -132,6 +132,34 @@ test "duplicate aliases and version mismatches are rejected" {
 }
 
 ///|
+test "declarations identify aliases on either side of a collision" {
+  let base = @exportdrift.snapshot_header(["id", "total"], Comma)
+  for
+    pair in [
+      (["total"], "column 2, first declared in column 1, alias 1"),
+      (["id"], "column 1, alias 1, first declared in column 1"),
+      (
+        ["ID", "编号", "编号"],
+        "column 1, alias 3, first declared in column 1, alias 2",
+      ),
+      (["ID", " "], "column 1, alias 2"),
+    ] {
+    let (aliases, location) = pair
+    let contract = {
+      ..base,
+      columns: [{ ..base.columns[0], aliases, }, base.columns[1]],
+    }
+    let message = try {
+      contract.validate()
+      ""
+    } catch {
+      @exportdrift.InvalidContract(detail) => detail
+    }
+    assert_true(message.has_suffix("(\{location})"), msg=message)
+  }
+}
+
+///|
 test "contract validation rejects NUL in an alias after a Unicode scalar" {
   let original = @exportdrift.snapshot_header(["id"], Comma)
   let contract = {
@@ -144,5 +172,7 @@ test "contract validation rejects NUL in an alias after a Unicode scalar" {
   } catch {
     @exportdrift.InvalidContract(message) => message
   }
-  assert_eq(message, "column names and aliases must not contain NUL (column 1)")
+  assert_eq(
+    message, "column names and aliases must not contain NUL (column 1, alias 1)",
+  )
 }

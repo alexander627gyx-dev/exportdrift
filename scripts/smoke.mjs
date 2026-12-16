@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -13,6 +13,16 @@ execFileSync('moon', ['test', '--target', 'js', 'cmd/exportdrift'], {
   ...options,
   env: { ...process.env, EXPORTDRIFT_CLI: cli, EXPORTDRIFT_NODE: process.execPath },
 });
+
+// Simulate a runtime without the filesystem loader. Never report schema drift.
+const unsupported = spawnSync(process.execPath, [
+  '--import', 'data:text/javascript,process.getBuiltinModule=undefined',
+  cli, 'check', 'examples/payments-contract.json', 'examples/payments-renamed.csv', '--json',
+], { cwd, encoding: 'utf8', timeout: options.timeout });
+if (unsupported.error) throw unsupported.error;
+assert.equal(unsupported.status, 2, unsupported.stderr);
+assert.equal(unsupported.stdout, '');
+assert.match(unsupported.stderr.trim(), /^Contract ".*": ExportDrift requires Node\.js 22\.4 or newer$/);
 
 // Only the parent process can close the output pipe before a write.
 const child = spawn(process.execPath, [

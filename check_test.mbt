@@ -39,6 +39,32 @@ test "prepared contracts reuse the index without retaining previous matches" {
 }
 
 ///|
+test "prepared CSV checks isolate malformed inputs and preserve drift reports" {
+  let source = { ..import_contract(), delimiter: "semicolon", }
+  let prepared = @exportdrift.PreparedContract::parse(
+    source.to_json().stringify(),
+  )
+  let inputs = [
+    "id;amount", "\"id;amount", "id", "", "\u{feff}\"Total\";记录编号;\"a;\nb\"\r\n\"unfinished data",
+  ]
+  let results = inputs.map(csv => {
+    Ok(prepared.check_csv(csv)) catch {
+      e => Err(e)
+    }
+  })
+  assert_true(results[0] is Ok({ compatible: true, .. }))
+  assert_true(results[1] is Err(UnclosedQuote))
+  guard results[2] is Ok(drift) else { fail("expected a drift report") }
+  assert_false(drift.compatible)
+  assert_eq(drift.issues.map(i => i.code), ["missing_required"])
+  assert_true(results[3] is Err(EmptyHeader))
+  guard results[4] is Ok(report) else { fail("expected a valid export") }
+  let expected = prepared.check_header(["Total", "记录编号", "a;\nb"])
+  assert_true(report.compatible)
+  assert_eq(report.to_json().stringify(), expected.to_json().stringify())
+}
+
+///|
 test "ordinary contract checks still validate edits to alias arrays" {
   let source = import_contract()
   let prepared = @exportdrift.PreparedContract::parse(
@@ -177,6 +203,35 @@ test "direct library calls reject NUL in an extra header column" {
   assert_false(report.compatible)
   assert_eq(report.issues.map(fn(issue) { issue.code }), ["nul_header"])
   assert_eq(report.issues[0].indices, [2])
+}
+
+///|
+test "duplicates point to the first exact spelling even among competing aliases" {
+  let prepared = @exportdrift.PreparedContract::parse(
+    import_contract().to_json().stringify(),
+  )
+  let report = prepared.check_header([
+    "Record ID", "extra", "id", "记录编号", "amount", "id", "Record ID", "记录编号",
+    "extra", "id",
+  ])
+  let duplicates = report.issues.filter(i => i.code == "duplicate_header")
+  assert_eq(duplicates.map(i => i.indices), [
+    [2, 5],
+    [0, 6],
+    [3, 7],
+    [1, 8],
+    [2, 9],
+  ])
+  assert_eq(report.issues.map(i => i.code), [
+    "extra_column", "duplicate_header", "duplicate_header", "duplicate_header", "duplicate_header",
+    "extra_column", "duplicate_header", "ambiguous_column",
+  ])
+  assert_eq(report.issues[7].indices, [0, 2, 3, 5, 6, 7, 9])
+  assert_false(report.compatible)
+  assert_eq(report.mapping.map(b => b.name), ["amount"])
+  assert_true(
+    prepared.check_header(["Record ID", "amount", "extra"]).compatible,
+  )
 }
 
 ///|

@@ -278,6 +278,26 @@ test "diagnostics count Unicode scalars and escape quoted line breaks" {
 }
 
 ///|
+test "incremental reads preserve embedded BOMs and diagnose errors after quoted newlines" {
+  // Exactly 4096 bytes through the first LF, including the file BOM.
+  let prefix = "\u{feff}\"" + "x".repeat(4091) + "\n"
+  assert_eq(@utf8.encode(prefix).length(), 4096)
+  let field = "\u{feff}🧾\r\n尾"
+  let good = fixture("continued.csv", prefix + field + "\",id\r\n1,2")
+  assert_eq(snapshot(good).columns[0].name, "x".repeat(4091) + "\n" + field)
+  let eof = fixture("continued-eof.csv", prefix + field + "\",id")
+  assert_eq(snapshot(eof), snapshot(good))
+  for suffix in ["", "\n"] {
+    let bad = fixture("bad-tail.csv", prefix + field + "\"x" + suffix)
+    let position = 4093 + field.char_length() + 2
+    assert_eq(
+      invalid_csv(bad),
+      "unexpected text after a closing quote at position \{position}",
+    )
+  }
+}
+
+///|
 test "escape terminal control characters without altering JSON names" {
   let controls = "note\u{85}\u{9b}31m\u{2028}\u{2029}\u{202e}尾"
   let escaped = "note\\u0085\\u009b31m\\u2028\\u2029\\u202e尾"
@@ -364,6 +384,36 @@ test "contract byte limit accepts one UTF-8 BOM and rejects overflow or invalid 
 }
 
 ///|
+test "contract errors locate the broken value without leaking decoder internals" {
+  let sample = snapshot(baseline).to_json().stringify()
+  let wrong_type = sample.replace(
+    old="\"aliases\":[]",
+    new="\"aliases\":[\"ID\",42]",
+  )
+  let message = invalid_contract(fixture("wrong-type.json", wrong_type))
+  assert_true(
+    message.has_suffix("/columns/0/aliases/1: expected string"),
+    msg=message,
+  )
+  assert_false(message.contains("JsonDecodeError"))
+  let missing = sample.replace(old=",\"required\":true", new="")
+  let detail = invalid_contract(fixture("missing.json", missing))
+  assert_true(
+    detail.has_suffix("/columns/0: Missing field required"),
+    msg=detail,
+  )
+  let duplicate = sample.replace(
+    old="\"aliases\":[]",
+    new="\"aliases\":[\"ID\",\"编号\",\"编号\"]",
+  )
+  assert_true(
+    invalid_contract(fixture("collision.json", duplicate)).has_suffix(
+      "(column 1, alias 3, first declared in column 1, alias 2)",
+    ),
+  )
+}
+
+///|
 test "unsupported versions and duplicate JSON fields are input errors" {
   let json = snapshot(baseline).to_json().stringify()
   for
@@ -408,7 +458,7 @@ test "long diagnostics keep the error and location without splitting a surrogate
       (
         bad_alias.to_json().stringify(),
         "declared more than once",
-        "first declared in column 1)",
+        "column 1, alias 2, first declared in column 1, alias 1)",
       ),
       ("{\"\{huge}\":1,\"\{huge}\":2}", "Duplicate key", "at line 1, column"),
     ] {

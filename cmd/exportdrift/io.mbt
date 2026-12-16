@@ -58,7 +58,7 @@ extern "js" fn exit_with(code : Int32) -> Unit =
   #| (code) => { process.exitCode = code; }
 
 ///|
-// CSV scans a growing Latin-1 prefix with the library's CSV grammar.
+// Latin-1 preserves byte offsets while the library scans CSV boundaries.
 // Contracts decode only after reaching EOF within the byte limit.
 extern "js" fn node_read_prefix(
   path : String,
@@ -67,8 +67,11 @@ extern "js" fn node_read_prefix(
   header_finished : (String) -> Bool,
 ) -> IoResult =
   #| (path, limit, utf8, headerFinished) => {
-  #|   const fs = process.getBuiltinModule("node:fs");
   #|   try {
+  #|     if (typeof process.getBuiltinModule !== "function") {
+  #|       throw Error("ExportDrift requires Node.js 22.4 or newer");
+  #|     }
+  #|     const fs = process.getBuiltinModule("node:fs");
   #|     const flags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
   #|     const fd = fs.openSync(path, flags);
   #|     try {
@@ -80,6 +83,7 @@ extern "js" fn node_read_prefix(
   #|       const lf = 0x0a;
   #|       const cr = 0x0d;
   #|       let size = 0;
+  #|       let scanned = 0;
   #|       let eof = false;
   #|       while (size <= limit) {
   #|         if (size === data.length) {
@@ -97,9 +101,16 @@ extern "js" fn node_read_prefix(
   #|         if (!utf8 && size <= limit) {
   #|           // Even a short read may already contain the entire header.
   #|           const chunk = data.subarray(size - received, size);
-  #|           if (chunk.includes(lf) || chunk.includes(cr)) {
-  #|             const text = data.toString("latin1", 0, size);
-  #|             if (headerFinished(text)) return { text, eof: false, error: "" };
+  #|           const lastBreak = Math.max(chunk.lastIndexOf(lf), chunk.lastIndexOf(cr));
+  #|           if (lastBreak >= 0) {
+  #|             // End at an ASCII line break so we never split a UTF-8
+  #|             // scalar (or a BOM) when inspecting a candidate boundary.
+  #|             const end = size - received + lastBreak + 1;
+  #|             const part = data.toString("latin1", scanned, end);
+  #|             if (headerFinished(part)) {
+  #|               return { text: scanned ? data.toString("latin1", 0, end) : part, eof: false, error: "" };
+  #|             }
+  #|             scanned = end;
   #|           }
   #|         }
   #|       }
@@ -220,33 +231,40 @@ fn read_header(
 ) -> Array[String] raise CliError {
   try {
     let max_bytes = 65536
-    let mut completed = -1
+    let scanner = @drift.HeaderScanner::new(delimiter)
+    let mut completed : Int32? = None
+    let mut scanned = 0
     let prefix = unpack(
       node_read_prefix(path, max_bytes, false, bytes => {
-        let skipped = csv_bom_length(bytes)
+        let skipped = if scanned == 0 { csv_bom_length(bytes) } else { 0 }
         let raw = bytes[skipped:].to_owned()
         try {
-          completed = @drift.header_length(raw, delimiter, eof=false)
-          true
+          completed = scanner.feed(raw)
+          scanned += bytes.length()
+          completed is Some(_)
         } catch {
-          @drift.IncompleteHeader => false
-          @drift.TextAfterQuote(position) =>
-            utf8_scalar_end(raw, position) <= raw.length()
+          // Replay just this failing chunk below, where the complete byte
+          // prefix is available to compute the diagnostic's scalar position.
           _ => true
         }
       }),
     )
     let text = prefix.text()
     let skipped = csv_bom_length(text)
-    let length = if completed >= 0 {
-      completed
+    let length = if completed is Some(n) {
+      n
     } else {
-      let raw = text[skipped:].to_owned()
+      let tail = text[scanned.max(skipped):].to_owned()
       let eof = prefix.eof()
-      @drift.header_length(raw, delimiter, eof~) catch {
-        @drift.IncompleteHeader =>
-          raise CliError("CSV header exceeds 65536 bytes")
-        error => raise CliError(header_error_message(error, raw, eof~))
+      let result = scanner.feed(tail, eof~) catch {
+        error => {
+          let raw = text[skipped:].to_owned()
+          raise CliError(header_error_message(error, raw, eof~))
+        }
+      }
+      match result {
+        Some(n) => n
+        None => raise CliError("CSV header exceeds 65536 bytes")
       }
     }
     if length + skipped > max_bytes {
@@ -279,6 +297,17 @@ fn read_contract(path : String) -> @drift.PreparedContract raise {
   } catch {
     CliError(message) | @drift.InvalidContract(message) =>
       raise CliError("Contract \{path_label}: \{diagnostic_detail(message)}")
+    @json.JsonDecodeError((context, reason)) => {
+      let pointer = context.to_string()
+      let field = if pointer.is_empty() { "root" } else { pointer }
+      let detail = match reason.split_once("::from_json: ") {
+        Some((_, message)) => message.to_owned()
+        None => reason
+      }
+      raise CliError(
+        "Contract \{path_label}: \{field}: \{diagnostic_detail(detail)}",
+      )
+    }
     error =>
       raise CliError(
         "Contract \{path_label}: \{diagnostic_detail(error.to_string())}",

@@ -65,26 +65,44 @@ fn is_blank_name(name : String) -> Bool {
 }
 
 ///|
-fn register_name(
+fn declaration(index : Int32, alias_index : Int32?) -> String {
+  match alias_index {
+    None => "column \{index + 1}"
+    Some(i) => "column \{index + 1}, alias \{i + 1}"
+  }
+}
+
+///|
+fn Contract::register_name(
+  self : Contract,
   owners : Map[String, Int32],
   name : String,
   index : Int32,
+  alias_index : Int32?,
 ) -> Unit raise ContractError {
   if is_blank_name(name) {
     raise InvalidContract(
-      "column names and aliases must not be blank (column \{index + 1})",
+      "column names and aliases must not be blank (\{declaration(index, alias_index)})",
     )
   }
   if name.contains("\u{0000}") {
     raise InvalidContract(
-      "column names and aliases must not contain NUL (column \{index + 1})",
+      "column names and aliases must not contain NUL (\{declaration(index, alias_index)})",
     )
   }
   owners.update(name, previous => {
     if previous is Some(first_index) {
       let label = Json(name).stringify()
+      // Resolve the original spelling only on error, keeping one integer
+      // per entry in the index used by every subsequent check.
+      let first = self.columns[first_index]
+      let original = if first.name == name {
+        None
+      } else {
+        first.aliases.search(name)
+      }
       raise InvalidContract(
-        "name or alias is declared more than once: \{label} (column \{index + 1}, first declared in column \{first_index + 1})",
+        "name or alias is declared more than once: \{label} (\{declaration(index, alias_index)}, first declared in \{declaration(first_index, original)})",
       )
     }
     Some(index)
@@ -116,9 +134,9 @@ fn Contract::prepare(self : Contract) -> PreparedContract raise ContractError {
   }
   let owners : Map[String, Int32] = Map([], capacity=self.columns.length())
   for index, column in self.columns {
-    register_name(owners, column.name, index)
-    for alternate in column.aliases {
-      register_name(owners, alternate, index)
+    self.register_name(owners, column.name, index, None)
+    for alias_index, alternate in column.aliases {
+      self.register_name(owners, alternate, index, Some(alias_index))
     }
   }
   { contract: self, delimiter, owners, }

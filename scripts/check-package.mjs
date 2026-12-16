@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 // Keep the distribution explicit. Run moon info before packaging to generate
-// both interface files in the checkout.
+// the library, CLI and example interface files in the checkout.
 const expected = new Set([
   'LICENSE', 'README.md', 'moon.mod', 'moon.pkg', 'pkg.generated.mbti',
   'check.mbt', 'check_test.mbt', 'contract.mbt', 'contract_test.mbt',
@@ -34,24 +34,32 @@ const tempRoot = realpathSync(tmpdir());
 const prefix = 'exportdrift-package-';
 const directory = mkdtempSync(join(tempRoot, prefix));
 
-function run(command, args) {
+function run(command, args, capture = false) {
   const result = spawnSync(command, args, {
     cwd: directory,
-    stdio: 'inherit',
+    stdio: ['ignore', capture ? 'pipe' : 'inherit', 'inherit'],
+    encoding: 'utf8',
     timeout: 120000,
   });
   if (result.error) throw result.error;
   if (result.status !== 0) {
     throw Error(command + ' ' + args.join(' ') + ' failed (' + (result.signal || result.status) + ').');
   }
+  return result.stdout;
 }
 
 try {
-  if (process.platform === 'win32') {
-    run('tar.exe', ['-xf', archive]);
-  } else {
-    run('unzip', ['-q', archive]);
+  // Extraction can silently collapse duplicate paths into one file.
+  const windows = process.platform === 'win32';
+  const tool = windows ? 'tar.exe' : 'unzip';
+  const listing = run(tool, [windows ? '-tf' : '-Z1', archive], true);
+  const remaining = new Set(expected);
+  for (const path of listing.replace(/\r?\n$/, '').split(/\r?\n/)) {
+    if (!expected.has(path)) throw Error('Unexpected Mooncakes archive entry: ' + JSON.stringify(path));
+    if (!remaining.delete(path)) throw Error('Duplicate Mooncakes archive entry: ' + path);
   }
+  if (remaining.size) throw Error('Missing Mooncakes archive files: ' + [...remaining].join(', '));
+  run(tool, [windows ? '-xf' : '-q', archive]);
   // Verify the entire extracted tree before building or running any of it.
   for (const path of readdirSync(directory, { recursive: true })) {
     const file = path.split(sep).join('/');

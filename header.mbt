@@ -54,18 +54,56 @@ priv enum FieldState {
 }
 
 ///|
-fn scan_header(
+/// Incremental first-record length scan. Only parser state is retained.
+struct HeaderScanner {
+  separator : Char
+  mut state : FieldState
+  mut length : Int32
+  mut bom : Int32
+  mut completed : Int32?
+}
+
+///|
+pub fn HeaderScanner::new(delimiter : Delimiter) -> HeaderScanner {
+  {
+    separator: delimiter.character(),
+    state: Start,
+    length: 0,
+    bom: 0,
+    completed: None,
+  }
+}
+
+///|
+/// Feed only new text, in order. None means more input is needed. Pass
+/// eof=true on the last chunk if the header has no record terminator.
+/// Success returns the cumulative header length (including the optional BOM)
+/// and ignores any following data. Use a new scanner for each input.
+pub fn HeaderScanner::feed(
+  self : HeaderScanner,
+  chunk : String,
+  eof~ : Bool = false,
+) -> Int32? raise HeaderError {
+  if self.completed is Some(length) {
+    return Some(length)
+  }
+  let result = self.scan(chunk, eof, _ => (), () => ())
+  self.completed = result
+  result
+}
+
+///|
+fn HeaderScanner::scan(
+  self : HeaderScanner,
   input : String,
-  delimiter : Delimiter,
   eof : Bool,
   write_char : (Char) -> Unit,
   finish_field : () -> Unit,
-) -> Int32 raise HeaderError {
-  let mut state = Start
-  let mut length = 0
-  let mut bom = 0
-  let mut has_content = false
-  let separator = delimiter.character()
+) -> Int32? raise HeaderError {
+  let mut state = self.state
+  let mut length = self.length
+  let mut bom = self.bom
+  let separator = self.separator
   for ch in input {
     if length == 0 && bom == 0 && ch == '\u{feff}' {
       bom = 1
@@ -80,11 +118,10 @@ fn scan_header(
         length += 1
         continue
       }
-      guard has_content else { raise EmptyHeader }
+      guard length > 0 else { raise EmptyHeader }
       finish_field()
-      return length + bom
+      return Some(length + bom)
     }
-    has_content = true
     length += 1
     if ch == separator && !(state is Quoted) {
       finish_field()
@@ -112,13 +149,18 @@ fn scan_header(
       AfterQuote => raise TextAfterQuote(length)
     }
   }
-  guard eof else { raise IncompleteHeader }
-  guard has_content else { raise EmptyHeader }
+  guard eof else {
+    self.state = state
+    self.length = length
+    self.bom = bom
+    return None
+  }
+  guard length > 0 else { raise EmptyHeader }
   if state is Quoted {
     raise UnclosedQuote
   }
   finish_field()
-  length + bom
+  Some(length + bom)
 }
 
 ///|
@@ -131,10 +173,15 @@ pub fn parse_header(
   let fields : Array[String] = []
   let mut field = StringBuilder()
   ignore(
-    scan_header(input, delimiter, true, ch => field.write_char(ch), () => {
-      fields.push(field.to_string())
-      field = StringBuilder()
-    }),
+    HeaderScanner::new(delimiter).scan(
+      input,
+      true,
+      ch => field.write_char(ch),
+      () => {
+        fields.push(field.to_string())
+        field = StringBuilder()
+      },
+    ),
   )
   fields
 }
@@ -148,5 +195,8 @@ pub fn header_length(
   delimiter : Delimiter,
   eof~ : Bool,
 ) -> Int32 raise HeaderError {
-  scan_header(input, delimiter, eof, _ => (), () => ())
+  match HeaderScanner::new(delimiter).feed(input, eof~) {
+    Some(length) => length
+    None => raise IncompleteHeader
+  }
 }

@@ -11,6 +11,7 @@ fn import_decisions() -> Array[String] raise {
   let prepared = @drift.PreparedContract::parse(schema)
   let exports = [
     ("baseline", "id,amount\nP01,120"),
+    ("malformed", "\"id,amount"),
     ("renamed", "金额,交易编号,备注\n120,P01,已入账"),
     ("ambiguous", "id,交易编号,amount\nP01,P02,120"),
     ("missing", "交易编号\nP01"),
@@ -18,8 +19,12 @@ fn import_decisions() -> Array[String] raise {
   let decisions = []
   for sample in exports {
     let (label, csv) = sample
-    let header = @drift.parse_header(csv, prepared.separator())
-    let report = prepared.check_header(header)
+    let report = prepared.check_csv(csv) catch {
+      error => {
+        decisions.push("\{label}: skip \{error.description()}")
+        continue
+      }
+    }
     if report.compatible {
       let bindings = report.mapping.map(b => "\{b.name}=\{b.index}")
       decisions.push("\{label}: import \{bindings.join(", ")}")
@@ -40,7 +45,7 @@ fn main {
 ///|
 test "the example only imports exports with unambiguous required fields" {
   assert_eq(import_decisions(), [
-    "baseline: import id=0, amount=1", "renamed: import id=1, amount=0", "ambiguous: skip ambiguous_column",
-    "missing: skip missing_required",
+    "baseline: import id=0, amount=1", "malformed: skip the CSV header has an unclosed quote",
+    "renamed: import id=1, amount=0", "ambiguous: skip ambiguous_column", "missing: skip missing_required",
   ])
 }

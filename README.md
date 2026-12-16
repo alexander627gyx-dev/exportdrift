@@ -13,10 +13,11 @@ node scripts/check-version.mjs
 moon run --target js examples/batch
 ```
 
-[批量示例](examples/batch/main.mbt) 依次检查原始表头、合法改名、别名冲突和缺列。输出的索引从 0 开始。
+[批量示例](examples/batch/main.mbt) 先读取一份契约，再逐份检查 CSV。第二份文件的引号未闭合，只跳过该文件，下一份仍可按别名导入。输出的索引从 0 开始。
 
 ```text
 baseline: import id=0, amount=1
+malformed: skip the CSV header has an unclosed quote
 renamed: import id=1, amount=0
 ambiguous: skip ambiguous_column
 missing: skip missing_required
@@ -37,6 +38,7 @@ node scripts/smoke.mjs _build/js/debug/build/cmd/exportdrift/exportdrift.js
 如需复现 CI 的覆盖率报告，请使用包含 `moon_cove.wasm` 的完整工具链，运行以下命令。报告统计进程内测试命中的覆盖点，不包括额外子进程的执行情况。
 
 ```sh
+moon coverage clean
 moon test --target js --deny-warn --enable-coverage
 moon coverage report -f full_summary
 ```
@@ -75,6 +77,8 @@ moon run --target js cmd/exportdrift -- check examples/payments-contract.json ex
 
 空字符串和仅由 Unicode 空白字符组成的名称（包括全角空格和不换行空格）不能用作列名或别名，允许额外列时也一样。有效名称两端的空格保留并参与匹配。终端报告和错误消息会转义 Unicode 行分隔符、段落分隔符、C1 控制符和双向文本控制符。`snapshot` 和 `check --json` 保留原始名称。
 
+契约类型错误会显示 JSON 路径，例如 `/columns/0/aliases/1: expected string` 表示第一列的第二个别名不是字符串。路径中的数组下标从 0 开始。别名冲突提示中的 `column` 和 `alias` 从 1 开始，同时标明重复声明和首次声明的位置。
+
 如果契约错误或生成快照时的列名错误详情超过 512 个 Unicode 字符，CLI 会保留前 384 个和后 128 个字符，中间标记为 `[truncated]`。文件路径单独显示。此限制不影响 JSON 报告或正常的检查结果。
 
 ## 从 Mooncakes 安装库
@@ -82,7 +86,7 @@ moon run --target js cmd/exportdrift -- check examples/payments-contract.json ex
 在调用方的 MoonBit 项目根目录安装：
 
 ```sh
-moon add alexander627gyx-dev/exportdrift@0.1.5
+moon add alexander627gyx-dev/exportdrift@0.1.6
 ```
 
 在调用方的 `moon.pkg` 中导入：
@@ -113,24 +117,43 @@ fn validate_export(contract_json : String, csv : String) -> @drift.Report raise 
 fn validate_batch(
   contract_json : String,
   exports : Array[String],
-) -> Array[@drift.Report] raise {
+) -> Array[Result[@drift.Report, @drift.HeaderError]] raise {
   let prepared = @drift.PreparedContract::parse(contract_json)
-  let reports = []
-  for csv in exports {
-    let header = @drift.parse_header(csv, prepared.separator())
-    reports.push(prepared.check_header(header))
-  }
-  reports
+  exports.map(csv => {
+    Ok(prepared.check_csv(csv)) catch {
+      error => Err(error)
+    }
+  })
 }
 ```
 
+契约无效时，整个批次在开始前报错。契约有效时，每份输入按原顺序对应一个结果。表头语法错误会返回 `Err`，缺列等契约冲突会返回 `Ok(report)` 且 `report.compatible` 为 `false`。只有 `Ok(report)` 且 `report.compatible` 为 `true` 时才可使用映射。
+
+0.1.6 新增的 `prepared.check_csv(csv)` 使用契约中的分隔符解析首条逻辑记录并检查表头。如果已有拆分好的列名，可以直接调用 `prepared.check_header(header)`。
+
 CSV 语法错误的位置从 1 开始，按 Unicode 码点计数，跳过开头的 BOM。用于截取原文的 `header_length` 仍计入 BOM。比如带 BOM 的 `中🧾"` 在第 3 个字符处出现意外引号。
+
+### 分块查找表头边界（0.1.6 新增）
+
+对于流式输入，可以用 `HeaderScanner` 在多个文本块之间保留引号状态。每次只传入新解码的文本，按文件分别创建扫描器。返回 `None` 时继续读取，返回 `Some(n)` 时停止。若最后一块没有记录终止符，传入 `eof=true` 完成检查。
+
+```moonbit
+fn header_size() -> Int32? raise {
+  let scanner = @drift.HeaderScanner::new(Comma)
+  // 引号内换行，第一块尚未结束表头
+  ignore(scanner.feed("\"备注\n"))
+  // 第二块包含记录终止符和第一条数据，返回 Some(10)
+  scanner.feed("跨行\",id\r\n1,2")
+}
+```
+
+长度按 Unicode 码点计算，包含文件开头的 BOM，不含记录终止符。扫描器只保存解析状态。需要列名时，保留已读取的文本并调用 `parse_header`。
 
 ## 验证和发布
 
 GitHub Actions 检查编译器版本、构建 CLI、运行单测以及 16,000 列宽表头等回归测试。同一个 JavaScript 构建产物会在 Node.js 22 和 24 上运行。CI 还会将 Mooncakes ZIP 解包到临时目录，确认 README 和许可证存在，再使用包内源码重新构建并运行 CLI 示例。通过后可从 CI 的 `exportdrift-mooncakes` 附件下载打包结果。Mooncakes 发布流程在上传前复用这套验证。
 
-本地先运行 `moon info --target js` 生成接口文件，再运行 `moon package`。将生成的 ZIP 路径传给 `node scripts/check-package.mjs` 即可复现解包验证。Windows 使用系统 `tar.exe`，其他系统使用 `unzip`。脚本在构建前检查解包后的文件清单，并将源码、测试、示例、文档和两个生成的接口文件与本地项目逐字节比较。增删发布文件时请同步更新脚本中的 `expected` 清单。
+本地先运行 `moon info --target js` 生成接口文件，再运行 `moon package`。将生成的 ZIP 路径传给 `node scripts/check-package.mjs` 即可复现解包验证。Windows 使用系统 `tar.exe`，其他系统使用 `unzip`。脚本在解压前拒绝重复、缺失或清单以外的条目，解压后再次核对文件清单，并将源码、测试、示例、文档以及库、CLI 和批量示例的接口文件与本地项目逐字节比较。增删发布文件时请同步更新脚本中的 `expected` 清单。
 
 ## 开源与参考
 

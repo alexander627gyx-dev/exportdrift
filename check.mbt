@@ -49,6 +49,16 @@ pub fn check_header(
 }
 
 ///|
+/// Parse the first logical record using the prepared delimiter. A malformed
+/// CSV header raises HeaderError. A valid but incompatible one returns a report.
+pub fn PreparedContract::check_csv(
+  self : PreparedContract,
+  csv : String,
+) -> Report raise HeaderError {
+  self.check_header(parse_header(csv, self.separator()))
+}
+
+///|
 /// Check one header without rebuilding the validated name index.
 pub fn PreparedContract::check_header(
   self : PreparedContract,
@@ -65,7 +75,14 @@ pub fn PreparedContract::check_header(
     issues.push({ code: "empty_header", name: "", indices: [], blocking: true, })
   }
   for index, name in header {
-    if is_blank_name(name) {
+    // Registered names are already validated. A first match for an owner
+    // cannot be a duplicate, even when it is an alias.
+    let owner = owners.get(name)
+    if owner is Some(slot) && first_positions[slot] < 0 {
+      first_positions[slot] = index
+      continue
+    }
+    if owner is None && is_blank_name(name) {
       issues.push({
         code: "blank_header",
         name,
@@ -74,7 +91,7 @@ pub fn PreparedContract::check_header(
       })
       continue
     }
-    if name.contains("\u{0000}") {
+    if owner is None && name.contains("\u{0000}") {
       issues.push({
         code: "nul_header",
         name,
@@ -83,27 +100,31 @@ pub fn PreparedContract::check_header(
       })
       continue
     }
-    if seen.get(name) is Some(previous) {
+    // Only extras and alternate spellings of an ambiguous field need a
+    // separate name table. Keep the first index of each exact spelling.
+    let previous = if owner is Some(slot) &&
+      header[first_positions[slot]] == name {
+      Some(first_positions[slot])
+    } else {
+      seen.get(name)
+    }
+    if previous is Some(first_index) {
       issues.push({
         code: "duplicate_header",
         name,
-        indices: [previous, index],
+        indices: [first_index, index],
         blocking: true,
       })
     } else {
       seen[name] = index
     }
-    match owners.get(name) {
-      Some(owner) => {
-        let first = first_positions[owner]
-        if first < 0 {
-          first_positions[owner] = index
-        } else if ambiguous_positions.get(owner) is Some(positions) {
+    match owner {
+      Some(slot) =>
+        if ambiguous_positions.get(slot) is Some(positions) {
           positions.push(index)
         } else {
-          ambiguous_positions[owner] = [first, index]
+          ambiguous_positions[slot] = [first_positions[slot], index]
         }
-      }
       None =>
         issues.push({
           code: "extra_column",

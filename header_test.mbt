@@ -50,6 +50,47 @@ test "quoted names round trip for every separator and prefix boundary" {
 }
 
 ///|
+test "incremental scanner preserves CSV grammar at every split point" {
+  for delimiter in [@exportdrift.Comma, Semicolon, Tab] {
+    let sep = delimiter.character().to_string()
+    let record = "\u{feff}\"中🧾\r\n\"\"a\"\{sep}id\{sep}"
+    let input = record + "\r\nignored\""
+    let expected = Some(record.char_length())
+    for i in 0..<=input.char_length() {
+      let offset = input.offset_of_nth_char(i).unwrap_or(input.length())
+      let scanner = @exportdrift.HeaderScanner::new(delimiter)
+      let first = scanner.feed(input[:offset].to_owned())
+      assert_eq(first, if i > record.char_length() { expected } else { None })
+      assert_eq(scanner.feed(input[offset:].to_owned(), eof=true), expected)
+      assert_eq(scanner.feed("\u{0}"), expected)
+    }
+    let scanner = @exportdrift.HeaderScanner::new(delimiter)
+    for ch in record {
+      assert_eq(scanner.feed(ch.to_string()), None)
+    }
+    assert_eq(scanner.feed("", eof=true), expected)
+  }
+}
+
+///|
+test "incremental diagnostics use global positions and only skip the first BOM" {
+  let scanner = @exportdrift.HeaderScanner::new(Comma)
+  assert_eq(scanner.feed("\u{feff}"), None)
+  assert_eq(scanner.feed("🧾,\u{feff}"), None)
+  let quote = Ok(scanner.feed("\"")) catch { e => Err(e) }
+  assert_true(quote is Err(UnexpectedQuote(4)))
+  let quoted = @exportdrift.HeaderScanner::new(Comma)
+  assert_eq(quoted.feed("\"a\n"), None)
+  assert_eq(quoted.feed("\""), None)
+  let extra = Ok(quoted.feed("x")) catch { e => Err(e) }
+  assert_true(extra is Err(TextAfterQuote(5)))
+  let partial = @exportdrift.HeaderScanner::new(Comma)
+  assert_eq(partial.feed("\"id"), None)
+  let unfinished = Ok(partial.feed("", eof=true)) catch { e => Err(e) }
+  assert_true(unfinished is Err(UnclosedQuote))
+}
+
+///|
 test "read only the first record" {
   assert_eq(@exportdrift.parse_header("id,amount\r\n3,10\r\n", Comma), [
     "id", "amount",
