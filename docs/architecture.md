@@ -19,6 +19,13 @@ cmd/exportdrift (CLI executable, js / Node.js 22.4+)
 └── main.mbt      # snapshot / check / batch / diff / normalize 统一策略参数解析与退出码约定
 ```
 
+## 终审前专项安全与健全性加固（0.6.0）
+
+1. **标准化默认零匹配保护**：`CheckPolicy::normalize_default()` 默认设置 `allow_zero_matches: false`，确保即使用户使用全可选 + `allow_extra: true` 契约，也不会在零规范列匹配时静默丢弃全部输入列；默认值填充仅作用于输出补齐，绝不计入真实匹配列数或覆盖率门禁。显式放宽时在 `NormalizeStats.warnings` 输出明确的数据丢失告警。
+2. **目录扫描完整性与 v2 批处理报告绑定**：目录扫描错误（`root_read_error`、`directory_read_error`、`directory_missing`）独立于文件筛选器记录在 `BatchReport.scan_errors` 中，并将宿主根路径脱敏为 `<root>`。`BatchSummary` 显式区分执行结束（`finished`）与扫描完整（`scan_complete`）；只有 `complete = finished && scan_complete` 且无文件/空任务失败时 `all_compatible()` 才返回 `true`。v2 报告内置确定性 128 位契约指纹（`Contract::fingerprint()`）、校验策略、筛选规则与模式标识，`parse_retry_report` 在启动任何重检前验证计数一致、路径无越界且契约/策略未漂移，并支持重扫恢复后的失败目录。
+3. **契约差异分析双方向健全性**：在 `ExistingExports` 与 `DownstreamConsumer` 两个方向综合考虑 `allow_extra`、`enforce_order`、`required` 与列/别名增删重命名的组合效应，防止因额外列与新别名重叠造成 `ambiguous_column` 或 `order_changed` 却误报 `Compatible`，并通过 704 组组合属性测试自动化证伪验证。
+4. **统一无歧义 CLI 参数解析**：五个子命令共用统一的参数扫描与约束校验层，在执行任何磁盘 I/O 或创建暂存文件之前完成缺失值、选项吞噬、重复选项、互斥冲突及数值边界检查，并通过 `--option=<value>` 与 `--` 规范支持连字符开头的模式和文件名。
+
 ## 防误放行与严格校验策略（0.5.0）
 
 1. **契约配置静态防护**：默认解析即主动拦截针对已知键的拼写错误（如 `delimeter`、`allow_extras`、`requred`）并给出 `did you mean` 建议，同时继续兼容 `description` 等文档字段；开启 `--strict` / `parse_contract_strict` 时拒绝任何未知 JSON 键以及契约中含不可见控制字符或首尾异常空白的列名与别名。

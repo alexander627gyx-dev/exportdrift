@@ -23,12 +23,157 @@ fn delimiter_named(name : String) -> @drift.Delimiter raise CliError {
 }
 
 ///|
-fn write_snapshot(path : String, delimiter : @drift.Delimiter) -> Int32 raise {
-  let header = read_header(path, delimiter)
-  let contract = @drift.snapshot_header(header, delimiter) catch {
+/// Split `--option=value` into `(option, Some(value))`. Plain tokens stay intact.
+fn split_option_token(arg : String) -> (String, String?) {
+  if arg.has_prefix("--") {
+    match arg.split_once("=") {
+      Some((flag, value)) => (flag.to_owned(), Some(value.to_owned()))
+      None => (arg, None)
+    }
+  } else {
+    (arg, None)
+  }
+}
+
+///|
+fn require_no_inline_value(
+  flag : String,
+  inline_val : String?,
+) -> Unit raise CliError {
+  if inline_val is Some(_) {
+    raise CliError("option \{flag} does not accept a value")
+  }
+}
+
+///|
+fn mark_unique_option(
+  seen : Map[String, Bool],
+  flag : String,
+) -> Unit raise CliError {
+  if seen.contains(flag) {
+    raise CliError("duplicate option: \{flag}")
+  }
+  seen[flag] = true
+}
+
+///|
+/// Read a required non-empty option value.
+/// - With `--opt=value`, hyphen-prefixed values (e.g. `--name=-*.csv`) are allowed.
+/// - With `--opt <value>`, subsequent option-like tokens starting with `-` are rejected
+///   so missing values never silently swallow later flags such as `--strict`.
+fn take_option_value(
+  args : ArrayView[String],
+  i : Int32,
+  flag : String,
+  inline_val : String?,
+) -> (String, Int32) raise CliError {
+  match inline_val {
+    Some(val) => {
+      if val.is_empty() {
+        raise CliError("empty value for \{flag}")
+      }
+      (val, i + 1)
+    }
+    None => {
+      guard i + 1 < args.length() else {
+        raise CliError("missing value for \{flag}")
+      }
+      let next = args[i + 1]
+      if next.is_empty() {
+        raise CliError("empty value for \{flag}")
+      }
+      if next == "--" || next.has_prefix("-") {
+        raise CliError(
+          "missing value for \{flag} (got option-like token \{Json(next).stringify()}; use \{flag}=\{next} if this value is intentional)",
+        )
+      }
+      (next, i + 2)
+    }
+  }
+}
+
+///|
+fn require_non_empty_positional(
+  value : String,
+  label : String,
+) -> Unit raise CliError {
+  if value.is_empty() {
+    raise CliError("invalid \{label}: must not be empty")
+  }
+}
+
+///|
+fn is_blank_text(s : String) -> Bool {
+  s.all(Char::is_whitespace)
+}
+
+///|
+fn cli_lex_compare(a : String, b : String) -> Int32 {
+  let sa = a.to_array()
+  let sb = b.to_array()
+  let limit = if sa.length() < sb.length() { sa.length() } else { sb.length() }
+  for i = 0; i < limit; i = i + 1 {
+    if sa[i] < sb[i] {
+      return -1
+    }
+    if sa[i] > sb[i] {
+      return 1
+    }
+  }
+  if sa.length() < sb.length() {
+    -1
+  } else if sa.length() > sb.length() {
+    1
+  } else {
+    0
+  }
+}
+
+///|
+priv struct SnapshotCliOptions {
+  csv_path : String
+  delimiter : @drift.Delimiter
+}
+
+///|
+fn parse_snapshot_args(
+  rest : ArrayView[String],
+) -> SnapshotCliOptions raise CliError {
+  let positional : Array[String] = []
+  let mut after_double_dash = false
+  let mut i = 0
+  while i < rest.length() {
+    let arg = rest[i]
+    if !after_double_dash && arg == "--" {
+      after_double_dash = true
+      i += 1
+      continue
+    }
+    if !after_double_dash && arg.has_prefix("-") {
+      raise CliError("unknown option: \{Json(arg).stringify()}")
+    }
+    positional.push(arg)
+    i += 1
+  }
+  guard positional.length() == 1 || positional.length() == 2 else {
+    raise CliError("Invalid arguments.\n\{usage()}")
+  }
+  require_non_empty_positional(positional[0], "CSV path")
+  let delimiter = if positional.length() == 2 {
+    delimiter_named(positional[1])
+  } else {
+    @drift.Comma
+  }
+  { csv_path: positional[0], delimiter, }
+}
+
+///|
+fn write_snapshot(opts : SnapshotCliOptions) -> Int32 raise {
+  let header = read_header(opts.csv_path, opts.delimiter)
+  let contract = @drift.snapshot_header(header, opts.delimiter) catch {
     @drift.InvalidContract(message) =>
       raise CliError(
-        "CSV \{Json(path).stringify()}: \{diagnostic_detail(message)}",
+        "CSV \{Json(opts.csv_path).stringify()}: \{diagnostic_detail(message)}",
       )
   }
   stdout(contract.to_json().stringify(indent=2))
@@ -94,54 +239,73 @@ fn parse_ratio(raw : String, flag : String) -> Double raise CliError {
 }
 
 ///|
-/// Try to consume a shared policy CLI flag at index `i`. Returns `Some(next_i)`
-/// if consumed, or `None` if the argument is not a policy flag.
+/// Try to consume a shared policy CLI flag at index `i`. Enforces uniqueness,
+/// mutual-exclusion (`--no-zero-matches` vs `--allow-zero-matches`), and strict
+/// value reading (supporting `--opt=val` while preventing missing values from
+/// swallowing subsequent flags).
 fn PolicyBuilder::try_consume(
   self : PolicyBuilder,
   args : ArrayView[String],
   i : Int32,
+  seen : Map[String, Bool],
 ) -> Int32? raise CliError {
-  match args[i] {
+  let (flag, inline_val) = split_option_token(args[i])
+  match flag {
     "--strict" => {
+      require_no_inline_value(flag, inline_val)
+      mark_unique_option(seen, flag)
       self.strict = true
       self.reject_unknown_fields = true
       Some(i + 1)
     }
     "--reject-unknown-fields" => {
+      require_no_inline_value(flag, inline_val)
+      mark_unique_option(seen, flag)
       self.reject_unknown_fields = true
       Some(i + 1)
     }
     "--no-zero-matches" => {
+      require_no_inline_value(flag, inline_val)
+      mark_unique_option(seen, flag)
+      if seen.contains("--allow-zero-matches") {
+        raise CliError(
+          "conflicting options: --no-zero-matches and --allow-zero-matches cannot be used together",
+        )
+      }
       self.zero_override = Some(false)
       Some(i + 1)
     }
     "--allow-zero-matches" => {
+      require_no_inline_value(flag, inline_val)
+      mark_unique_option(seen, flag)
+      if seen.contains("--no-zero-matches") {
+        raise CliError(
+          "conflicting options: --no-zero-matches and --allow-zero-matches cannot be used together",
+        )
+      }
       self.zero_override = Some(true)
       Some(i + 1)
     }
     "--min-matched" => {
-      guard i + 1 < args.length() else {
-        raise CliError("missing value for --min-matched")
-      }
-      self.min_matched = Some(
-        parse_non_negative_int(args[i + 1], "--min-matched"),
-      )
-      Some(i + 2)
+      mark_unique_option(seen, flag)
+      let (raw, next_i) = take_option_value(args, i, flag, inline_val)
+      self.min_matched = Some(parse_non_negative_int(raw, flag))
+      Some(next_i)
     }
     "--min-match-ratio" => {
-      guard i + 1 < args.length() else {
-        raise CliError("missing value for --min-match-ratio")
-      }
-      self.min_ratio = Some(parse_ratio(args[i + 1], "--min-match-ratio"))
-      Some(i + 2)
+      mark_unique_option(seen, flag)
+      let (raw, next_i) = take_option_value(args, i, flag, inline_val)
+      self.min_ratio = Some(parse_ratio(raw, flag))
+      Some(next_i)
     }
     _ => None
   }
 }
 
 ///|
-fn PolicyBuilder::build(
+fn PolicyBuilder::build_with_base(
   self : PolicyBuilder,
+  lenient_base : @drift.CheckPolicy,
 ) -> (@drift.ContractParseOptions, @drift.CheckPolicy) raise CliError {
   let parse_opts : @drift.ContractParseOptions = {
     reject_unknown_fields: self.reject_unknown_fields,
@@ -150,7 +314,7 @@ fn PolicyBuilder::build(
   let base = if self.strict {
     @drift.CheckPolicy::strict()
   } else {
-    @drift.CheckPolicy::default()
+    lenient_base
   }
   let allow_zero = match self.zero_override {
     Some(v) => v
@@ -169,35 +333,87 @@ fn PolicyBuilder::build(
 }
 
 ///|
-fn check_files_with_args(rest : ArrayView[String]) -> Int32 raise {
+fn PolicyBuilder::build(
+  self : PolicyBuilder,
+) -> (@drift.ContractParseOptions, @drift.CheckPolicy) raise CliError {
+  self.build_with_base(@drift.CheckPolicy::default())
+}
+
+///|
+fn PolicyBuilder::build_for_normalize(
+  self : PolicyBuilder,
+) -> (@drift.ContractParseOptions, @drift.CheckPolicy) raise CliError {
+  self.build_with_base(@drift.CheckPolicy::normalize_default())
+}
+
+///|
+priv struct CheckCliOptions {
+  contract_path : String
+  csv_path : String
+  as_json : Bool
+  parse_opts : @drift.ContractParseOptions
+  policy : @drift.CheckPolicy
+}
+
+///|
+fn parse_check_args(rest : ArrayView[String]) -> CheckCliOptions raise CliError {
   let positional : Array[String] = []
+  let seen : Map[String, Bool] = Map([])
   let mut as_json = false
   let pb = PolicyBuilder::new()
+  let mut after_double_dash = false
   let mut i = 0
   while i < rest.length() {
     let arg = rest[i]
-    if arg == "--json" {
-      as_json = true
+    if !after_double_dash && arg == "--" {
+      after_double_dash = true
       i += 1
-    } else if pb.try_consume(rest, i) is Some(next_i) {
-      i = next_i
-    } else if arg.has_prefix("-") {
-      raise CliError("Invalid arguments.\n\{usage()}")
-    } else {
-      positional.push(arg)
-      i += 1
+      continue
     }
+    if !after_double_dash {
+      if pb.try_consume(rest, i, seen) is Some(next_i) {
+        i = next_i
+        continue
+      }
+      let (flag, inline_val) = split_option_token(arg)
+      if flag == "--json" {
+        require_no_inline_value(flag, inline_val)
+        mark_unique_option(seen, flag)
+        as_json = true
+        i += 1
+        continue
+      }
+      if arg.has_prefix("-") {
+        raise CliError("unknown option: \{Json(arg).stringify()}")
+      }
+    }
+    positional.push(arg)
+    i += 1
   }
   guard positional.length() == 2 else {
     raise CliError("Invalid arguments.\n\{usage()}")
   }
+  require_non_empty_positional(positional[0], "contract path")
+  require_non_empty_positional(positional[1], "CSV path")
   let (parse_opts, policy) = pb.build()
-  let contract = read_contract_with_options(positional[0], parse_opts)
-  let header = read_header(positional[1], contract.separator())
-  let report = contract.check_header_with_policy(header, policy) catch {
+  {
+    contract_path: positional[0],
+    csv_path: positional[1],
+    as_json,
+    parse_opts,
+    policy,
+  }
+}
+
+///|
+fn check_files_with_args(rest : ArrayView[String]) -> Int32 raise {
+  let opts = parse_check_args(rest)
+  let contract = read_contract_with_options(opts.contract_path, opts.parse_opts)
+  let header = read_header(opts.csv_path, contract.separator())
+  let report = contract.check_header_with_policy(header, opts.policy) catch {
     @drift.InvalidPolicy(msg) => raise CliError(msg)
   }
-  if as_json {
+  if opts.as_json {
     stdout(report.to_json().stringify(indent=2))
   } else {
     print_report(report)
@@ -275,6 +491,7 @@ priv struct BatchCliOptions {
   out_path : String?
   as_json : Bool
   show_progress : Bool
+  fail_on_empty : Bool
   parse_opts : @drift.ContractParseOptions
   policy : @drift.CheckPolicy
 }
@@ -282,8 +499,10 @@ priv struct BatchCliOptions {
 ///|
 fn parse_batch_args(rest : ArrayView[String]) -> BatchCliOptions raise CliError {
   let positional : Array[String] = []
+  let seen : Map[String, Bool] = Map([])
   let extensions : Array[String] = []
   let mut match_all_ext = false
+  let mut has_explicit_filter = false
   let include_names : Array[String] = []
   let exclude_names : Array[String] = []
   let include_paths : Array[String] = []
@@ -292,87 +511,115 @@ fn parse_batch_args(rest : ArrayView[String]) -> BatchCliOptions raise CliError 
   let mut out_path : String? = None
   let mut as_json = false
   let mut show_progress = false
+  let mut fail_on_empty = false
   let pb = PolicyBuilder::new()
+  let mut after_double_dash = false
   let mut i = 0
   while i < rest.length() {
     let arg = rest[i]
-    if pb.try_consume(rest, i) is Some(next_i) {
-      i = next_i
+    if !after_double_dash && arg == "--" {
+      after_double_dash = true
+      i += 1
       continue
     }
-    match arg {
-      "--json" => {
-        as_json = true
-        i += 1
+    if !after_double_dash {
+      if pb.try_consume(rest, i, seen) is Some(next_i) {
+        i = next_i
+        continue
       }
-      "--progress" => {
-        show_progress = true
-        i += 1
-      }
-      "--ext" => {
-        guard i + 1 < rest.length() else {
-          raise CliError("missing value for --ext")
+      let (flag, inline_val) = split_option_token(arg)
+      match flag {
+        "--json" => {
+          require_no_inline_value(flag, inline_val)
+          mark_unique_option(seen, flag)
+          as_json = true
+          i += 1
+          continue
         }
-        let ext = rest[i + 1]
-        if ext == "*" {
-          match_all_ext = true
-        } else {
-          extensions.push(ext)
+        "--progress" => {
+          require_no_inline_value(flag, inline_val)
+          mark_unique_option(seen, flag)
+          show_progress = true
+          i += 1
+          continue
         }
-        i += 2
-      }
-      "--name" => {
-        guard i + 1 < rest.length() else {
-          raise CliError("missing value for --name")
+        "--fail-on-empty" => {
+          require_no_inline_value(flag, inline_val)
+          mark_unique_option(seen, flag)
+          fail_on_empty = true
+          i += 1
+          continue
         }
-        include_names.push(rest[i + 1])
-        i += 2
-      }
-      "--exclude-name" => {
-        guard i + 1 < rest.length() else {
-          raise CliError("missing value for --exclude-name")
+        "--ext" => {
+          let (ext, next_i) = take_option_value(rest, i, flag, inline_val)
+          has_explicit_filter = true
+          if ext == "*" {
+            match_all_ext = true
+          } else {
+            extensions.push(ext)
+          }
+          i = next_i
+          continue
         }
-        exclude_names.push(rest[i + 1])
-        i += 2
-      }
-      "--path" => {
-        guard i + 1 < rest.length() else {
-          raise CliError("missing value for --path")
+        "--name" => {
+          let (val, next_i) = take_option_value(rest, i, flag, inline_val)
+          has_explicit_filter = true
+          include_names.push(val)
+          i = next_i
+          continue
         }
-        include_paths.push(rest[i + 1])
-        i += 2
-      }
-      "--exclude-path" => {
-        guard i + 1 < rest.length() else {
-          raise CliError("missing value for --exclude-path")
+        "--exclude-name" => {
+          let (val, next_i) = take_option_value(rest, i, flag, inline_val)
+          has_explicit_filter = true
+          exclude_names.push(val)
+          i = next_i
+          continue
         }
-        exclude_paths.push(rest[i + 1])
-        i += 2
-      }
-      "--retry-from" => {
-        guard i + 1 < rest.length() else {
-          raise CliError("missing value for --retry-from")
+        "--path" => {
+          let (val, next_i) = take_option_value(rest, i, flag, inline_val)
+          has_explicit_filter = true
+          include_paths.push(val)
+          i = next_i
+          continue
         }
-        retry_from = Some(rest[i + 1])
-        i += 2
-      }
-      "--out" => {
-        guard i + 1 < rest.length() else {
-          raise CliError("missing value for --out")
+        "--exclude-path" => {
+          let (val, next_i) = take_option_value(rest, i, flag, inline_val)
+          has_explicit_filter = true
+          exclude_paths.push(val)
+          i = next_i
+          continue
         }
-        out_path = Some(rest[i + 1])
-        i += 2
-      }
-      _ if arg.has_prefix("-") =>
-        raise CliError("unknown option: \{Json(arg).stringify()}")
-      _ => {
-        positional.push(arg)
-        i += 1
+        "--retry-from" => {
+          mark_unique_option(seen, flag)
+          let (val, next_i) = take_option_value(rest, i, flag, inline_val)
+          retry_from = Some(val)
+          i = next_i
+          continue
+        }
+        "--out" => {
+          mark_unique_option(seen, flag)
+          let (val, next_i) = take_option_value(rest, i, flag, inline_val)
+          out_path = Some(val)
+          i = next_i
+          continue
+        }
+        _ if arg.has_prefix("-") =>
+          raise CliError("unknown option: \{Json(arg).stringify()}")
+        _ => ()
       }
     }
+    positional.push(arg)
+    i += 1
   }
   guard positional.length() == 2 else {
     raise CliError("Invalid arguments.\n\{usage()}")
+  }
+  require_non_empty_positional(positional[0], "contract path")
+  require_non_empty_positional(positional[1], "directory path")
+  if retry_from is Some(_) && has_explicit_filter {
+    raise CliError(
+      "conflicting options: --retry-from cannot be combined with explicit filter options (--ext, --name, --exclude-name, --path, --exclude-path)",
+    )
   }
   let final_ext = if match_all_ext {
     []
@@ -394,6 +641,7 @@ fn parse_batch_args(rest : ArrayView[String]) -> BatchCliOptions raise CliError 
     out_path,
     as_json,
     show_progress,
+    fail_on_empty,
     parse_opts,
     policy,
   }
@@ -407,11 +655,18 @@ fn run_batch_with_cancel(
   let contract = read_contract_with_options(opts.contract_path, opts.parse_opts)
   let separator = contract.separator()
   let mut read_errors : Map[String, String] = Map([])
+  let mut scan_errors : Array[@drift.ScanError] = []
+  let mut batch_mode = "full"
+  let mut saved_metadata_filter : @drift.BatchFilter? = None
   let (paths, filter) = match opts.retry_from {
     Some(report_path) => {
-      // Ensure the root directory still exists before retrying failed entries.
-      ignore(scan_directory(opts.dir_path))
-      let failed_paths = read_retry_paths(report_path)
+      batch_mode = "retry"
+      let plan = read_retry_plan(
+        report_path,
+        contract,
+        opts.policy,
+        opts.policy.strict,
+      )
       let pass_all : @drift.BatchFilter = {
         extensions: [],
         include_names: [],
@@ -419,11 +674,40 @@ fn run_batch_with_cancel(
         include_paths: [],
         exclude_paths: [],
       }
-      (failed_paths, pass_all)
+      let effective_filter = match plan.filter {
+        Some(f) => f
+        None => @drift.BatchFilter::default()
+      }
+      saved_metadata_filter = plan.filter
+      let combined : Array[String] = []
+      let seen_paths : Map[String, Bool] = Map([])
+      for p in plan.failed_files {
+        if !seen_paths.contains(p) {
+          seen_paths[p] = true
+          combined.push(p)
+        }
+      }
+      if !plan.failed_dirs.is_empty() {
+        let rescan = scan_directory_subset(opts.dir_path, plan.failed_dirs)
+        read_errors = rescan.read_errors
+        scan_errors = rescan.scan_errors
+        for p in rescan.files {
+          if effective_filter.matches_path(p) && !seen_paths.contains(p) {
+            seen_paths[p] = true
+            combined.push(p)
+          }
+        }
+        // Confirm target root directory exists without scanning unrelated subdirectories.
+      } else if verify_directory_root(opts.dir_path) is Some(root_err) {
+        scan_errors = [root_err]
+      }
+      combined.sort_by(cli_lex_compare)
+      (combined, pass_all)
     }
     None => {
       let scanned = scan_directory(opts.dir_path)
       read_errors = scanned.read_errors
+      scan_errors = scanned.scan_errors
       let filter : @drift.BatchFilter = {
         extensions: opts.extensions,
         include_names: opts.include_names,
@@ -435,8 +719,12 @@ fn run_batch_with_cancel(
     }
   }
 
+  let batch_opts : @drift.BatchOptions = {
+    fail_on_empty: opts.fail_on_empty || opts.policy.strict,
+    mode: batch_mode,
+  }
   let uninstall = node_install_cancel_hook(() => cancel.cancel())
-  let report = contract.check_batch_with_policy(
+  let raw_report = contract.check_batch_with_options(
     paths,
     fn(rel_path) {
       if read_errors.get(rel_path) is Some(scan_err) {
@@ -445,8 +733,10 @@ fn run_batch_with_cancel(
       let full = node_join_path(opts.dir_path, rel_path)
       read_header_classified(full, separator)
     },
-    opts.policy,
+    policy=opts.policy,
     filter~,
+    scan_errors~,
+    options=batch_opts,
     on_progress=fn(ev) {
       if opts.show_progress {
         stderr("[\{ev.processed}/\{ev.total}] \{ev.status.label()} \{ev.path}")
@@ -461,7 +751,19 @@ fn run_batch_with_cancel(
   }
   uninstall()
 
-  if report.summary.cancelled || !report.summary.complete {
+  let report = match saved_metadata_filter {
+    Some(orig_filter) =>
+      {
+        ..raw_report,
+        metadata: { ..raw_report.metadata, filter: orig_filter, },
+      }
+    None => raw_report
+  }
+
+  // Only execution cancellation aborts without writing a report (exit 2).
+  // Completed runs with directory scan errors or empty-task failure emit an
+  // explicitly non-passing report (complete=false / empty_failed=true) and exit 1.
+  if report.summary.cancelled || !report.summary.finished {
     stderr(
       "Batch inspection cancelled after \{report.summary.processed}/\{report.summary.total_selected} file(s); no output file was published.",
     )
@@ -497,54 +799,71 @@ priv struct DiffCliOptions {
 ///|
 fn parse_diff_args(rest : ArrayView[String]) -> DiffCliOptions raise CliError {
   let positional : Array[String] = []
+  let seen : Map[String, Bool] = Map([])
   let mut direction : @drift.CompatibilityDirection = ExistingExports
   let mut fail_on_review = false
   let mut out_path : String? = None
   let mut as_json = false
+  let mut after_double_dash = false
   let mut i = 0
   while i < rest.length() {
     let arg = rest[i]
-    match arg {
-      "--json" => {
-        as_json = true
-        i += 1
-      }
-      "--fail-on-review" => {
-        fail_on_review = true
-        i += 1
-      }
-      "--direction" => {
-        guard i + 1 < rest.length() else {
-          raise CliError("missing value for --direction")
+    if !after_double_dash && arg == "--" {
+      after_double_dash = true
+      i += 1
+      continue
+    }
+    if !after_double_dash {
+      let (flag, inline_val) = split_option_token(arg)
+      match flag {
+        "--json" => {
+          require_no_inline_value(flag, inline_val)
+          mark_unique_option(seen, flag)
+          as_json = true
+          i += 1
+          continue
         }
-        direction = match rest[i + 1] {
-          "existing" | "existing_exports" => ExistingExports
-          "downstream" | "downstream_consumer" => DownstreamConsumer
-          other =>
-            raise CliError(
-              "unsupported --direction value \{Json(other).stringify()}: expected existing or downstream",
-            )
+        "--fail-on-review" => {
+          require_no_inline_value(flag, inline_val)
+          mark_unique_option(seen, flag)
+          fail_on_review = true
+          i += 1
+          continue
         }
-        i += 2
-      }
-      "--out" => {
-        guard i + 1 < rest.length() else {
-          raise CliError("missing value for --out")
+        "--direction" => {
+          mark_unique_option(seen, flag)
+          let (raw, next_i) = take_option_value(rest, i, flag, inline_val)
+          direction = match raw {
+            "existing" | "existing_exports" => ExistingExports
+            "downstream" | "downstream_consumer" => DownstreamConsumer
+            other =>
+              raise CliError(
+                "unsupported --direction value \{Json(other).stringify()}: expected existing or downstream",
+              )
+          }
+          i = next_i
+          continue
         }
-        out_path = Some(rest[i + 1])
-        i += 2
-      }
-      _ if arg.has_prefix("-") =>
-        raise CliError("unknown option: \{Json(arg).stringify()}")
-      _ => {
-        positional.push(arg)
-        i += 1
+        "--out" => {
+          mark_unique_option(seen, flag)
+          let (val, next_i) = take_option_value(rest, i, flag, inline_val)
+          out_path = Some(val)
+          i = next_i
+          continue
+        }
+        _ if arg.has_prefix("-") =>
+          raise CliError("unknown option: \{Json(arg).stringify()}")
+        _ => ()
       }
     }
+    positional.push(arg)
+    i += 1
   }
   guard positional.length() == 2 else {
     raise CliError("Invalid arguments.\n\{usage()}")
   }
+  require_non_empty_positional(positional[0], "old contract path")
+  require_non_empty_positional(positional[1], "new contract path")
   {
     old_path: positional[0],
     new_path: positional[1],
@@ -600,6 +919,7 @@ fn parse_normalize_args(
   rest : ArrayView[String],
 ) -> NormalizeCliOptions raise CliError {
   let positional : Array[String] = []
+  let seen : Map[String, Bool] = Map([])
   let mut out_path = ""
   let mut extra_columns : @drift.ExtraColumnsPolicy = Drop
   let mut output_delimiter : @drift.Delimiter? = None
@@ -608,91 +928,121 @@ fn parse_normalize_args(
   let mut write_bom = false
   let mut as_json = false
   let pb = PolicyBuilder::new()
+  let mut after_double_dash = false
   let mut i = 0
   while i < rest.length() {
     let arg = rest[i]
-    if pb.try_consume(rest, i) is Some(next_i) {
-      i = next_i
+    if !after_double_dash && arg == "--" {
+      after_double_dash = true
+      i += 1
       continue
     }
-    match arg {
-      "--json" => {
-        as_json = true
-        i += 1
+    if !after_double_dash {
+      if pb.try_consume(rest, i, seen) is Some(next_i) {
+        i = next_i
+        continue
       }
-      "--bom" => {
-        write_bom = true
-        i += 1
-      }
-      "--out" => {
-        guard i + 1 < rest.length() else {
-          raise CliError("missing value for --out")
+      let (flag, inline_val) = split_option_token(arg)
+      match flag {
+        "--json" => {
+          require_no_inline_value(flag, inline_val)
+          mark_unique_option(seen, flag)
+          as_json = true
+          i += 1
+          continue
         }
-        out_path = rest[i + 1]
-        i += 2
-      }
-      "--extra" => {
-        guard i + 1 < rest.length() else {
-          raise CliError("missing value for --extra")
+        "--bom" => {
+          require_no_inline_value(flag, inline_val)
+          mark_unique_option(seen, flag)
+          write_bom = true
+          i += 1
+          continue
         }
-        extra_columns = match rest[i + 1] {
-          "keep" => Keep
-          "drop" => Drop
-          "reject" => Reject
-          other =>
-            raise CliError(
-              "unsupported --extra value \{Json(other).stringify()}: expected keep, drop, or reject",
-            )
+        "--out" => {
+          mark_unique_option(seen, flag)
+          let (val, next_i) = take_option_value(rest, i, flag, inline_val)
+          out_path = val
+          i = next_i
+          continue
         }
-        i += 2
-      }
-      "--delimiter" => {
-        guard i + 1 < rest.length() else {
-          raise CliError("missing value for --delimiter")
+        "--extra" => {
+          mark_unique_option(seen, flag)
+          let (raw, next_i) = take_option_value(rest, i, flag, inline_val)
+          extra_columns = match raw {
+            "keep" => Keep
+            "drop" => Drop
+            "reject" => Reject
+            other =>
+              raise CliError(
+                "unsupported --extra value \{Json(other).stringify()}: expected keep, drop, or reject",
+              )
+          }
+          i = next_i
+          continue
         }
-        output_delimiter = Some(delimiter_named(rest[i + 1]))
-        i += 2
-      }
-      "--line-ending" => {
-        guard i + 1 < rest.length() else {
-          raise CliError("missing value for --line-ending")
+        "--delimiter" => {
+          mark_unique_option(seen, flag)
+          let (raw, next_i) = take_option_value(rest, i, flag, inline_val)
+          output_delimiter = Some(delimiter_named(raw))
+          i = next_i
+          continue
         }
-        line_ending = match rest[i + 1] {
-          "lf" => Lf
-          "crlf" => Crlf
-          other =>
-            raise CliError(
-              "unsupported --line-ending value \{Json(other).stringify()}: expected lf or crlf",
-            )
+        "--line-ending" => {
+          mark_unique_option(seen, flag)
+          let (raw, next_i) = take_option_value(rest, i, flag, inline_val)
+          line_ending = match raw {
+            "lf" => Lf
+            "crlf" => Crlf
+            other =>
+              raise CliError(
+                "unsupported --line-ending value \{Json(other).stringify()}: expected lf or crlf",
+              )
+          }
+          i = next_i
+          continue
         }
-        i += 2
-      }
-      "--default" => {
-        guard i + 1 < rest.length() else {
-          raise CliError("missing value for --default")
+        "--default" => {
+          let (spec, next_i) = take_option_value(rest, i, flag, inline_val)
+          match spec.split_once("=") {
+            Some((col, val)) => {
+              let col_name = col.to_owned()
+              if col_name.is_empty() || is_blank_text(col_name) {
+                raise CliError(
+                  "invalid --default value \{Json(spec).stringify()}: column name must not be empty",
+                )
+              }
+              if defaults.contains(col_name) {
+                raise CliError(
+                  "duplicate --default for column \{Json(col_name).stringify()}",
+                )
+              }
+              defaults[col_name] = val.to_owned()
+            }
+            None =>
+              raise CliError(
+                "invalid --default value \{Json(spec).stringify()}: expected column=value",
+              )
+          }
+          i = next_i
+          continue
         }
-        let spec = rest[i + 1]
-        match spec.split_once("=") {
-          Some((col, val)) => defaults[col.to_owned()] = val.to_owned()
-          None =>
-            raise CliError(
-              "invalid --default value \{Json(spec).stringify()}: expected column=value",
-            )
-        }
-        i += 2
-      }
-      _ if arg.has_prefix("-") =>
-        raise CliError("unknown option: \{Json(arg).stringify()}")
-      _ => {
-        positional.push(arg)
-        i += 1
+        _ if arg.has_prefix("-") =>
+          raise CliError("unknown option: \{Json(arg).stringify()}")
+        _ => ()
       }
     }
+    positional.push(arg)
+    i += 1
   }
-  guard positional.length() == 2 && !out_path.is_empty() else {
+  guard positional.length() == 2 else {
     raise CliError("Invalid arguments.\n\{usage()}")
   }
-  let (parse_opts, policy) = pb.build()
+  require_non_empty_positional(positional[0], "contract path")
+  require_non_empty_positional(positional[1], "CSV path")
+  guard !out_path.is_empty() else {
+    raise CliError("missing required option: --out")
+  }
+  let (parse_opts, policy) = pb.build_for_normalize()
   {
     contract_path: positional[0],
     input_path: positional[1],
@@ -768,7 +1118,16 @@ fn run_normalize_with_cancel(
   uninstall()
   if !stream_err.is_empty() {
     if stream_err.has_prefix("DRIFT:") {
-      stdout(terminal_text(stream_err[6:].to_owned()))
+      let msg = stream_err[6:].to_owned()
+      if opts.as_json {
+        let payload : Json = {
+          "normalized": Json::boolean(false),
+          "error": Json::string(msg),
+        }
+        stdout(payload.stringify(indent=2))
+      } else {
+        stdout(terminal_text(msg))
+      }
       return 1
     }
     let detail = if stream_err.has_prefix("IO:") {
@@ -787,11 +1146,14 @@ fn run_normalize_with_cancel(
   if opts.as_json {
     stdout(stats.to_json().stringify(indent=2))
   } else {
-    stdout(
-      terminal_text(
-        "Normalized \{stats.data_rows} data row(s) (\{stats.input_columns} -> \{stats.output_columns} columns, delimiter=\{stats.output_delimiter}) to \{opts.out_path}",
-      ),
+    let buf = StringBuilder()
+    buf.write_string(
+      "Normalized \{stats.data_rows} data row(s) (\{stats.input_columns} -> \{stats.output_columns} columns, delimiter=\{stats.output_delimiter}) to \{opts.out_path}",
     )
+    for warning in stats.warnings {
+      buf.write_string("\nWARNING: \{warning}")
+    }
+    stdout(terminal_text(buf.to_string()))
   }
   0
 }
@@ -800,21 +1162,20 @@ fn run_normalize_with_cancel(
 fn usage() -> String {
   (
     #|Usage:
-    #|  exportdrift snapshot <csv> [comma|semicolon|tab]
+    #|  exportdrift snapshot [--] <csv> [comma|semicolon|tab]
     #|  exportdrift check <contract.json> <csv> [--strict] [--reject-unknown-fields] [--no-zero-matches|--allow-zero-matches] [--min-matched <n>] [--min-match-ratio <0..1>] [--json]
-    #|  exportdrift batch <contract.json> <dir> [--ext <ext>] [--name <glob>] [--exclude-name <glob>] [--path <glob>] [--exclude-path <glob>] [--retry-from <report.json>] [--out <file>] [--progress] [--strict] [--min-matched <n>] [--min-match-ratio <0..1>] [--json]
+    #|  exportdrift batch <contract.json> <dir> [--ext <ext>] [--name <glob>] [--exclude-name <glob>] [--path <glob>] [--exclude-path <glob>] [--retry-from <report.json>] [--fail-on-empty] [--out <file>] [--progress] [--strict] [--min-matched <n>] [--min-match-ratio <0..1>] [--json]
     #|  exportdrift diff <old-contract.json> <new-contract.json> [--direction existing|downstream] [--fail-on-review] [--out <file>] [--json]
-    #|  exportdrift normalize <contract.json> <csv> --out <output.csv> [--extra keep|drop|reject] [--delimiter comma|semicolon|tab] [--default <col=val>] [--line-ending lf|crlf] [--bom] [--strict] [--min-matched <n>] [--min-match-ratio <0..1>] [--json]
-    #|Exit codes: 0 compatible; 1 drift, failed files, or breaking contract change; 2 invalid input, usage, I/O error, or cancelled.
+    #|  exportdrift normalize <contract.json> <csv> --out <output.csv> [--extra keep|drop|reject] [--delimiter comma|semicolon|tab] [--default <col=val>] [--line-ending lf|crlf] [--bom] [--strict] [--allow-zero-matches|--no-zero-matches] [--min-matched <n>] [--min-match-ratio <0..1>] [--json]
+    #|Notes: Pass `--option=<value>` for hyphen-prefixed option values, and `--` before hyphen-prefixed positional file names.
+    #|Exit codes: 0 compatible; 1 drift, failed/incomplete batch, or breaking/reviewed contract change; 2 invalid input, usage, I/O error, or cancelled.
   )
 }
 
 ///|
 fn run(args : Array[String]) -> Int32 raise {
   match args[:] {
-    ["snapshot", csv] => write_snapshot(csv, @drift.Comma)
-    ["snapshot", csv, delimiter] =>
-      write_snapshot(csv, delimiter_named(delimiter))
+    ["snapshot", .. rest] => write_snapshot(parse_snapshot_args(rest))
     ["check", .. rest] => check_files_with_args(rest)
     ["batch", .. rest] => {
       let opts = parse_batch_args(rest)

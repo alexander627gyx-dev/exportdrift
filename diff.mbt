@@ -460,27 +460,39 @@ pub fn diff_contracts(
     let overlap = shared_names(old_col, new_col)
     let (impact, migration) = match direction {
       ExistingExports =>
-        if old_preserved {
-          (
-            ChangeImpact::Compatible,
-            "old canonical name \"\{old_col.name}\" is retained as an alias of \"\{new_col.name}\"; existing exports remain valid",
-          )
-        } else {
+        if !old_preserved {
           (
             ChangeImpact::Breaking,
             "add \"\{old_col.name}\" to aliases of \"\{new_col.name}\" so existing exports using the previous header keep passing",
           )
-        }
-      DownstreamConsumer =>
-        if new_known_to_old {
+        } else if old_contract.allow_extra &&
+          !old_prep.owners.contains(new_col.name) {
           (
-            Compatible,
-            "new canonical name \"\{new_col.name}\" was already an alias of \"\{old_col.name}\" in the old contract",
+            ChangeImpact::ManualReview,
+            "old contract has allow_extra=true; existing exports containing both \"\{old_col.name}\" and extra column \"\{new_col.name}\" will fail with ambiguous_column — verify no historical export emits both names before rollout",
           )
         } else {
           (
-            Breaking,
+            ChangeImpact::Compatible,
+            "old canonical name \"\{old_col.name}\" is retained as an alias of \"\{new_col.name}\" and cannot collide with undeclared extra columns",
+          )
+        }
+      DownstreamConsumer =>
+        if !new_known_to_old {
+          (
+            ChangeImpact::Breaking,
             "older consumers do not recognize \"\{new_col.name}\"; update consumers or normalize headers back to \"\{old_col.name}\"",
+          )
+        } else if new_contract.allow_extra &&
+          !new_prep.owners.contains(old_col.name) {
+          (
+            ChangeImpact::ManualReview,
+            "new contract has allow_extra=true; new exports containing both \"\{new_col.name}\" and extra column \"\{old_col.name}\" will trigger ambiguous_column in older consumers",
+          )
+        } else {
+          (
+            ChangeImpact::Compatible,
+            "new canonical name \"\{new_col.name}\" was already an alias of \"\{old_col.name}\" in the old contract and cannot collide with extra columns",
           )
         }
     }
@@ -524,6 +536,13 @@ pub fn diff_contracts(
               "required column \"\{col.name}\" was removed; new exports may omit a column required by older consumers",
               "keep supplying \"\{col.name}\" until downstream consumers migrate to the new contract",
             )
+          } else if new_contract.allow_extra &&
+            (!col.aliases.is_empty() || old_contract.enforce_order) {
+            (
+              ChangeImpact::ManualReview,
+              "optional column \"\{col.name}\" was removed while new contract sets allow_extra=true; new exports emitting \"\{col.name}\" or its legacy aliases as extra columns may trigger ambiguous_column or order_changed in older consumers",
+              "confirm new exports do not emit removed column names/aliases as extras, or upgrade downstream consumers first",
+            )
           } else {
             (
               ChangeImpact::Compatible,
@@ -553,13 +572,28 @@ pub fn diff_contracts(
         ExistingExports =>
           if col.required {
             (
-              Breaking,
+              ChangeImpact::Breaking,
               "new required column \"\{col.name}\" was added",
               "mark \"\{col.name}\" optional during rollout or backfill it in all existing exports before enforcing",
             )
+          } else if old_contract.allow_extra &&
+            (!col.aliases.is_empty() || new_contract.enforce_order) {
+            let hazard = if !col.aliases.is_empty() &&
+              new_contract.enforce_order {
+              "ambiguous_column or order_changed"
+            } else if !col.aliases.is_empty() {
+              "ambiguous_column"
+            } else {
+              "order_changed"
+            }
+            (
+              ChangeImpact::ManualReview,
+              "new optional column \"\{col.name}\" was added while old contract had allow_extra=true; existing exports that already used \"\{col.name}\" or its aliases as extra columns may fail with \{hazard}",
+              "audit existing exports for extra columns colliding with \"\{col.name}\" or its aliases before rollout",
+            )
           } else {
             (
-              Compatible,
+              ChangeImpact::Compatible,
               "new optional column \"\{col.name}\" was added",
               "safe rollout; upstream exporters may adopt \"\{col.name}\" incrementally",
             )
@@ -674,15 +708,30 @@ pub fn diff_contracts(
         if old_prep.owners.get(alias_name) is Some(prev_oi) && prev_oi != oi {
           continue
         }
-        let (impact, migration) = match direction {
+        let (impact, detail, migration) = match direction {
           ExistingExports =>
-            (
-              ChangeImpact::Compatible,
-              "adding alias \"\{alias_name}\" to \"\{new_col.name}\" accepts additional header spellings without breaking existing exports",
-            )
+            if old_contract.allow_extra {
+              let hazard = if new_contract.enforce_order {
+                "ambiguous_column or order_changed"
+              } else {
+                "ambiguous_column"
+              }
+              (
+                ChangeImpact::ManualReview,
+                "alias \"\{alias_name}\" added to column \"\{new_col.name}\" while old contract had allow_extra=true (existing CSVs containing \"\{alias_name}\" as an extra column alongside \"\{old_col.name}\" or out of order may fail with \{hazard})",
+                "verify no existing exports already emit \"\{alias_name}\" as an extra column alongside \"\{old_col.name}\" (or its aliases) before enabling this alias",
+              )
+            } else {
+              (
+                ChangeImpact::Compatible,
+                "alias \"\{alias_name}\" added to column \"\{new_col.name}\"",
+                "adding alias \"\{alias_name}\" to \"\{new_col.name}\" accepts additional header spellings without breaking existing exports",
+              )
+            }
           DownstreamConsumer =>
             (
               ChangeImpact::Breaking,
+              "alias \"\{alias_name}\" added to column \"\{new_col.name}\"",
               "older consumers do not recognize new alias \"\{alias_name}\"; normalize headers to \"\{old_col.name}\" before downstream import",
             )
         }
@@ -690,7 +739,7 @@ pub fn diff_contracts(
           kind: AliasAdded,
           impact,
           fields: [new_col.name],
-          detail: "alias \"\{alias_name}\" added to column \"\{new_col.name}\"",
+          detail,
           migration,
           old_value: None,
           new_value: Some(alias_name),
@@ -705,23 +754,38 @@ pub fn diff_contracts(
         if new_prep.owners.get(alias_name) is Some(next_ni) && next_ni != ni {
           continue
         }
-        let (impact, migration) = match direction {
+        let (impact, detail, migration) = match direction {
           ExistingExports =>
             (
-              Breaking,
+              ChangeImpact::Breaking,
+              "alias \"\{alias_name}\" removed from column \"\{new_col.name}\"",
               "keep alias \"\{alias_name}\" on \"\{new_col.name}\" until all producers stop emitting that header",
             )
           DownstreamConsumer =>
-            (
-              Compatible,
-              "removing alias \"\{alias_name}\" narrows new exports to names still understood by older consumers",
-            )
+            if new_contract.allow_extra {
+              let hazard = if old_contract.enforce_order {
+                "ambiguous_column or order_changed"
+              } else {
+                "ambiguous_column"
+              }
+              (
+                ChangeImpact::ManualReview,
+                "alias \"\{alias_name}\" removed from column \"\{new_col.name}\" while new contract sets allow_extra=true (new exports emitting \"\{alias_name}\" as an extra column may trigger \{hazard} in older consumers)",
+                "ensure new exports do not emit removed alias \"\{alias_name}\" as an extra column before upgrading older consumers",
+              )
+            } else {
+              (
+                ChangeImpact::Compatible,
+                "alias \"\{alias_name}\" removed from column \"\{new_col.name}\"",
+                "removing alias \"\{alias_name}\" narrows new exports to names still understood by older consumers",
+              )
+            }
         }
         changes.push({
           kind: AliasRemoved,
           impact,
           fields: [new_col.name],
-          detail: "alias \"\{alias_name}\" removed from column \"\{new_col.name}\"",
+          detail,
           migration,
           old_value: Some(alias_name),
           new_value: None,

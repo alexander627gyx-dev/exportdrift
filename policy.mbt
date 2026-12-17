@@ -76,11 +76,25 @@ pub extend CheckPolicy with ToJson::{to_json}
 pub extend CheckPolicy with @json.FromJson::{from_json}
 
 ///|
-/// Default backward-compatible lenient policy.
+/// Default backward-compatible lenient policy for header checking.
 pub fn CheckPolicy::default() -> CheckPolicy {
   {
     strict: false,
     allow_zero_matches: true,
+    min_matched_columns: None,
+    min_match_ratio: None,
+    detect_delimiter_mismatch: false,
+    detect_suspicious_names: false,
+  }
+}
+
+///|
+/// Safe default policy for CSV normalization: blocks zero canonical column
+/// matches so unrelated CSV data is never silently dropped.
+pub fn CheckPolicy::normalize_default() -> CheckPolicy {
+  {
+    strict: false,
+    allow_zero_matches: false,
     min_matched_columns: None,
     min_match_ratio: None,
     detect_delimiter_mismatch: false,

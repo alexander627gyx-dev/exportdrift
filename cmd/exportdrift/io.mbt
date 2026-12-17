@@ -347,26 +347,63 @@ fn read_header_classified(
 }
 
 ///|
-extern "js" fn node_scan_directory(root : String) -> String =
-  #| (root) => {
+extern "js" fn node_scan_directory(
+  root : String,
+  sub_dirs_json : String,
+) -> String =
+  #| (root, subDirsJson) => {
+  #|   const sanitize = (msg) => {
+  #|     let text = String(msg).replace(/[\u0000-\u001f]/g, ch => JSON.stringify(ch).slice(1, -1));
+  #|     if (root && root.length > 0) {
+  #|       text = text.split(root).join("<root>");
+  #|       const fwd = root.replace(/\\/g, "/");
+  #|       if (fwd !== root) text = text.split(fwd).join("<root>");
+  #|     }
+  #|     return text;
+  #|   };
   #|   try {
   #|     if (typeof process.getBuiltinModule !== "function") {
   #|       throw Error("ExportDrift requires Node.js 22.4 or newer");
   #|     }
   #|     const fs = process.getBuiltinModule("node:fs");
   #|     const path = process.getBuiltinModule("node:path");
-  #|     const stat = fs.statSync(root);
-  #|     if (!stat.isDirectory()) throw Error("expected a directory");
+  #|     let rootStat;
+  #|     try {
+  #|       rootStat = fs.statSync(root);
+  #|     } catch (error) {
+  #|       const code = error && error.code ? error.code : "";
+  #|       if (code === "EACCES" || code === "EPERM") {
+  #|         return JSON.stringify({
+  #|           error: "",
+  #|           files: [],
+  #|           read_errors: {},
+  #|           scan_errors: [{ path: ".", kind: "root_read_error", error: sanitize(error.message) }],
+  #|         });
+  #|       }
+  #|       throw error;
+  #|     }
+  #|     if (!rootStat.isDirectory()) throw Error("expected a directory");
   #|     const files = [];
+  #|     const seenFiles = new Set();
   #|     const readErrors = {};
-  #|     const sanitize = (msg) => String(msg).replace(/[\u0000-\u001f]/g, ch => JSON.stringify(ch).slice(1, -1));
+  #|     const scanErrors = [];
+  #|     const seenScanDirs = new Set();
+  #|     const recordScanError = (relKey, kind, error) => {
+  #|       if (seenScanDirs.has(relKey)) return;
+  #|       seenScanDirs.add(relKey);
+  #|       scanErrors.push({ path: relKey, kind, error: sanitize(error.message) });
+  #|     };
   #|     function walk(absDir, relPrefix) {
   #|       let entries;
   #|       try {
   #|         entries = fs.readdirSync(absDir, { withFileTypes: true });
   #|       } catch (error) {
+  #|         const code = error && error.code ? error.code : "";
   #|         const key = relPrefix === "" ? "." : relPrefix;
-  #|         readErrors[key] = sanitize(error.message);
+  #|         const kind = key === "."
+  #|           ? "root_read_error"
+  #|           : (code === "ENOENT" ? "directory_missing" : "directory_read_error");
+  #|         recordScanError(key, kind, error);
   #|         return;
   #|       }
   #|       entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
@@ -376,25 +413,44 @@ extern "js" fn node_scan_directory(root : String) -> String =
   #|         if (entry.isDirectory()) {
   #|           walk(full, rel);
   #|         } else if (entry.isFile()) {
-  #|           files.push(rel);
+  #|           if (!seenFiles.has(rel)) {
+  #|             seenFiles.add(rel);
+  #|             files.push(rel);
+  #|           }
   #|         } else if (entry.isSymbolicLink()) {
   #|           try {
   #|             const targetStat = fs.statSync(full);
-  #|             if (targetStat.isFile()) {
+  #|             if (targetStat.isFile() && !seenFiles.has(rel)) {
+  #|               seenFiles.add(rel);
   #|               files.push(rel);
   #|             }
   #|           } catch (error) {
-  #|             files.push(rel);
+  #|             if (!seenFiles.has(rel)) {
+  #|               seenFiles.add(rel);
+  #|               files.push(rel);
+  #|             }
   #|             readErrors[rel] = sanitize(error.message);
   #|           }
   #|         }
   #|       }
   #|     }
-  #|     walk(root, "");
-  #|     return JSON.stringify({ error: "", files, read_errors: readErrors });
+  #|     const subDirs = JSON.parse(subDirsJson);
+  #|     if (subDirs.length === 0) {
+  #|       walk(root, "");
+  #|     } else {
+  #|       for (const relDir of subDirs) {
+  #|         if (relDir === "." || relDir === "") {
+  #|           walk(root, "");
+  #|         } else {
+  #|           const fullSub = path.join(root, ...relDir.split("/"));
+  #|           walk(fullSub, relDir);
+  #|         }
+  #|       }
+  #|     }
+  #|     files.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  #|     return JSON.stringify({ error: "", files, read_errors: readErrors, scan_errors: scanErrors });
   #|   } catch (error) {
-  #|     const message = String(error.message).replace(/[\u0000-\u001f]/g, ch => JSON.stringify(ch).slice(1, -1));
-  #|     return JSON.stringify({ error: message, files: [], read_errors: {} });
+  #|     return JSON.stringify({ error: sanitize(error.message), files: [], read_errors: {}, scan_errors: [] });
   #|   }
   #| }
 
@@ -503,11 +559,53 @@ priv struct DirScanResult {
   error : String
   files : Array[String]
   read_errors : Map[String, String]
+  scan_errors : Array[@drift.ScanError]
+}
+
+///|
+extern "js" fn node_verify_directory(root : String) -> String =
+  #| (root) => {
+  #|   try {
+  #|     if (typeof process.getBuiltinModule !== "function") {
+  #|       throw Error("ExportDrift requires Node.js 22.4 or newer");
+  #|     }
+  #|     const fs = process.getBuiltinModule("node:fs");
+  #|     const stat = fs.statSync(root);
+  #|     if (!stat.isDirectory()) return "expected a directory";
+  #|     return "";
+  #|   } catch (error) {
+  #|     const code = error && error.code ? error.code : "";
+  #|     const msg = String(error.message).replace(/[\u0000-\u001f]/g, ch => JSON.stringify(ch).slice(1, -1));
+  #|     if (code === "EACCES" || code === "EPERM") {
+  #|       return "EACCES:" + msg;
+  #|     }
+  #|     return msg;
+  #|   }
+  #| }
+
+///|
+fn verify_directory_root(root : String) -> @drift.ScanError? raise CliError {
+  let err = node_verify_directory(root)
+  if err.is_empty() {
+    None
+  } else if err.has_prefix("EACCES:") {
+    Some({ path: ".", kind: "root_read_error", error: err[7:].to_owned(), })
+  } else {
+    raise CliError("Directory \{Json(root).stringify()}: \{err}")
+  }
 }
 
 ///|
 fn scan_directory(root : String) -> DirScanResult raise CliError {
-  let raw = node_scan_directory(root)
+  scan_directory_subset(root, [])
+}
+
+///|
+fn scan_directory_subset(
+  root : String,
+  sub_dirs : Array[String],
+) -> DirScanResult raise CliError {
+  let raw = node_scan_directory(root, ToJson::to_json(sub_dirs).stringify())
   let parsed : DirScanResult = @json.from_json(@json.parse(raw)) catch {
     error =>
       raise CliError(
@@ -521,7 +619,12 @@ fn scan_directory(root : String) -> DirScanResult raise CliError {
 }
 
 ///|
-fn read_retry_paths(path : String) -> Array[String] raise CliError {
+fn read_retry_plan(
+  path : String,
+  contract : @drift.PreparedContract,
+  policy : @drift.CheckPolicy,
+  strict_binding : Bool,
+) -> @drift.RetryPlan raise CliError {
   let label = Json(path).stringify()
   let max_mib = 16
   let res = unpack(node_read_utf8_limited(path, max_mib * 1024 * 1024)) catch {
@@ -530,13 +633,14 @@ fn read_retry_paths(path : String) -> Array[String] raise CliError {
   if !res.eof() {
     raise CliError("Batch report \{label}: report exceeds \{max_mib} MiB")
   }
-  @drift.extract_failed_paths(res.text()) catch {
-    @drift.InvalidContract(msg) =>
+  @drift.parse_retry_report(
+    res.text(),
+    contract,
+    current_policy=Some(policy),
+    strict_binding~,
+  ) catch {
+    @drift.InvalidRetryReport(msg) =>
       raise CliError("Batch report \{label}: \{diagnostic_detail(msg)}")
-    error =>
-      raise CliError(
-        "Batch report \{label}: \{diagnostic_detail(error.to_string())}",
-      )
   }
 }
 

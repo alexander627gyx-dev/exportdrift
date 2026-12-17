@@ -171,3 +171,204 @@ test "row width mismatch, unknown default, syntax error, and cancellation report
   }
   assert_true(cancelled is Err(@exportdrift.Cancelled(0)))
 }
+
+///|
+test "normalize blocks zero-match data loss by default even when defaults are configured" {
+  let loose_json =
+    #|{"version":1,"delimiter":"comma","allow_extra":true,"enforce_order":false,
+    #| "columns":[
+    #|   {"name":"id","aliases":[],"required":false},
+    #|   {"name":"note","aliases":[],"required":false}
+    #| ]}
+  let prepared = @exportdrift.PreparedContract::parse(loose_json)
+  let unrelated = "product,price\napple,10\npear,22\n"
+
+  // Default normalize rejects zero-match CSV to prevent dropping all input columns.
+  let blocked = Ok(prepared.normalize_csv(unrelated)) catch { e => Err(e) }
+  match blocked {
+    Err(@exportdrift.IncompatibleHeader(report)) as err => {
+      assert_false(report.compatible)
+      assert_true(
+        report.issues.any(fn(i) {
+          i.code == "zero_matched_columns" && i.blocking
+        }),
+      )
+      assert_true(
+        err.unwrap_err().description().contains("refusing to drop input data"),
+      )
+    }
+    _ => fail("expected IncompatibleHeader for zero-match normalize")
+  }
+
+  // Configuring default values must NOT mask zero matched columns.
+  let with_defaults = Ok(
+    prepared.normalize_csv(unrelated, options={
+      ..@exportdrift.NormalizeOptions::default(),
+      defaults: Map([("id", "FALLBACK"), ("note", "N/A")]),
+    }),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(with_defaults is Err(@exportdrift.IncompatibleHeader(_)))
+
+  // Explicit allow_zero_matches=true succeeds for Drop/Keep with explicit data-loss warning,
+  // while Reject still rejects extra columns.
+  let allow_zero : @exportdrift.CheckPolicy = {
+    ..@exportdrift.CheckPolicy::normalize_default(),
+    allow_zero_matches: true,
+  }
+  let (dropped_out, drop_stats) = prepared.normalize_csv(
+    unrelated,
+    options={ ..@exportdrift.NormalizeOptions::default(), extra_columns: Drop, },
+    policy=allow_zero,
+  )
+  assert_eq(dropped_out, "id,note\n,\n,\n")
+  assert_eq(drop_stats.mapped_columns, 0)
+  assert_eq(drop_stats.defaulted_columns, 2)
+  assert_eq(drop_stats.dropped_extra_columns, 2)
+  assert_false(drop_stats.warnings.is_empty())
+  assert_true(drop_stats.warnings[0].contains("dropped"))
+
+  let (kept_out, keep_stats) = prepared.normalize_csv(
+    unrelated,
+    options={
+      ..@exportdrift.NormalizeOptions::default(),
+      extra_columns: Keep,
+      defaults: Map([("id", "DEF")]),
+    },
+    policy=allow_zero,
+  )
+  assert_eq(kept_out, "id,note,product,price\nDEF,,apple,10\nDEF,,pear,22\n")
+  assert_eq(keep_stats.mapped_columns, 0)
+  assert_eq(keep_stats.kept_extra_columns, 2)
+  assert_false(keep_stats.warnings.is_empty())
+
+  let rejected_zero = Ok(
+    prepared.normalize_csv(
+      unrelated,
+      options={
+        ..@exportdrift.NormalizeOptions::default(),
+        extra_columns: Reject,
+      },
+      policy=allow_zero,
+    ),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(
+    rejected_zero
+    is Err(@exportdrift.RejectedExtraColumns(["product", "price"])),
+  )
+
+  // Partial match (1 real match + 1 defaulted optional column) succeeds cleanly with no warnings,
+  // and min_matched_columns / min_match_ratio count ONLY real matches (not defaults).
+  let partial = "id,extra\nP1,ok\n"
+  let (part_out, part_stats) = prepared.normalize_csv(partial, options={
+    ..@exportdrift.NormalizeOptions::default(),
+    defaults: Map([("note", "EMPTY")]),
+  })
+  assert_eq(part_out, "id,note\nP1,EMPTY\n")
+  assert_eq(part_stats.mapped_columns, 1)
+  assert_eq(part_stats.defaulted_columns, 1)
+  assert_true(part_stats.warnings.is_empty())
+
+  let below_min = Ok(
+    prepared.normalize_csv(
+      partial,
+      options={
+        ..@exportdrift.NormalizeOptions::default(),
+        defaults: Map([("note", "EMPTY")]),
+      },
+      policy={
+        ..@exportdrift.CheckPolicy::normalize_default(),
+        min_matched_columns: Some(2),
+      },
+    ),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(below_min is Err(@exportdrift.IncompatibleHeader(_)))
+
+  let below_ratio = Ok(
+    prepared.normalize_csv(partial, policy={
+      ..@exportdrift.CheckPolicy::normalize_default(),
+      min_match_ratio: Some(0.75),
+    }),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(below_ratio is Err(@exportdrift.IncompatibleHeader(_)))
+}
+
+///|
+test "normalize rejects unknown default columns, malformed CSV rows, empty input, and invalid policies" {
+  let c_json =
+    #|{"version":1,"delimiter":"comma","allow_extra":true,"enforce_order":false,
+    #| "columns":[{"name":"id","aliases":[],"required":true},{"name":"note","aliases":[],"required":false}]}
+  let prepared = @exportdrift.PreparedContract::parse(c_json)
+  // Unknown default column raises UnknownDefaultColumn.
+  let bad_default = Ok(
+    @exportdrift.CsvNormalizer::new(prepared, options={
+      ..@exportdrift.NormalizeOptions::default(),
+      defaults: Map([("nonexistent", "x")]),
+    }),
+  ) catch {
+    e => Err(e)
+  }
+  match bad_default {
+    Err(@exportdrift.UnknownDefaultColumn(col) as err) => {
+      assert_eq(col, "nonexistent")
+      assert_true(err.description().contains("nonexistent"))
+    }
+    _ => fail("expected UnknownDefaultColumn")
+  }
+  // Invalid CheckPolicy raises InvalidNormalizePolicy.
+  let bad_policy = Ok(
+    @exportdrift.CsvNormalizer::new(prepared, policy={
+      ..@exportdrift.CheckPolicy::normalize_default(),
+      min_matched_columns: Some(-1),
+    }),
+  ) catch {
+    e => Err(e)
+  }
+  match bad_policy {
+    Err(@exportdrift.InvalidPolicyOption(_) as err) =>
+      assert_true(err.description().contains("min_matched_columns"))
+    _ => fail("expected InvalidPolicyOption")
+  }
+  // Empty CSV raises EmptyInput.
+  let empty_err = Ok(prepared.normalize_csv("")) catch { e => Err(e) }
+  match empty_err {
+    Err(@exportdrift.EmptyInput as err) =>
+      assert_true(err.description().contains("empty"))
+    _ => fail("expected EmptyInput")
+  }
+  // Malformed data row quotes raise CsvSyntaxError with record number.
+  let bad_quote = Ok(prepared.normalize_csv("id,note\n1,\"unclosed\n")) catch {
+    e => Err(e)
+  }
+  match bad_quote {
+    Err(@exportdrift.SyntaxError(2, _, _, _) as err) =>
+      assert_true(err.description().contains("record 2"))
+    _ => fail("expected SyntaxError at record 2")
+  }
+  let text_after = Ok(prepared.normalize_csv("id,note\n1,\"ok\"bad\n")) catch {
+    e => Err(e)
+  }
+  assert_true(text_after is Err(@exportdrift.SyntaxError(2, _, _, _)))
+  let unexpected_q = Ok(prepared.normalize_csv("id,note\n1,a\"b\n")) catch {
+    e => Err(e)
+  }
+  assert_true(unexpected_q is Err(@exportdrift.SyntaxError(2, _, _, _)))
+  // CRLF and BOM output work cleanly even across 1-char chunk streaming with NUL rejection.
+  let (crlf_out, crlf_stats) = prepared.normalize_csv(
+    "id,note\r\n1,\"a\"\"b\"\r\n",
+    options={
+      ..@exportdrift.NormalizeOptions::default(),
+      line_ending: Crlf,
+      write_bom: true,
+    },
+  )
+  assert_true(crlf_out.has_prefix("\u{feff}id,note\r\n"))
+  assert_eq(crlf_stats.data_rows, 1)
+}

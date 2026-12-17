@@ -1031,3 +1031,826 @@ test "strict mode, min match thresholds, contract typo detection, and delimiter 
   assert_false(path_exists(blocked_out))
   remove_dir_recursive(dir)
 }
+
+///|
+fn command_in_process(args : Array[String], expected : Int32) -> Output raise {
+  let argv = ToJson::to_json(args).stringify()
+  let output = capture_in_process(() => execute(argv), (status, stdout, stderr) => {
+    status,
+    stdout,
+    stderr,
+  })
+  assert_eq(output.status, expected, msg="\{argv} \{output.stderr}")
+  if expected == 2 {
+    assert_eq(output.stdout, "")
+    assert_false(output.stderr.is_empty())
+  } else {
+    assert_eq(output.stderr, "")
+  }
+  output
+}
+
+///|
+extern "js" fn capture_in_process(
+  invoke : () -> Int32,
+  result : (Int32, String, String) -> Output,
+) -> Output =
+  #| (local, result) => {
+  #|   const out = process.stdout.write, err = process.stderr.write;
+  #|   let stdout = "", stderr = "";
+  #|   try {
+  #|     process.stdout.write = text => { stdout += text; return true; };
+  #|     process.stderr.write = text => { stderr += text; return true; };
+  #|     const status = local();
+  #|     return result(status, stdout, stderr);
+  #|   } finally {
+  #|     process.stdout.write = out;
+  #|     process.stderr.write = err;
+  #|   }
+  #| }
+
+///|
+extern "js" fn create_empty_subdir(root : String, rel : String) -> String =
+  #| (root, rel) => {
+  #|   const fs = process.getBuiltinModule("node:fs");
+  #|   const path = process.getBuiltinModule("node:path");
+  #|   const full = path.join(root, ...rel.split("/"));
+  #|   fs.mkdirSync(full, { recursive: true });
+  #|   return full;
+  #| }
+
+///|
+// Inject deterministic directory read/delete faults cross-platform (Windows & Linux)
+// and unconditionally restore fs methods in finally.
+// rules_json format: [{"target": "<abs path>", "op": "eacces" | "delete_on_enter"}]
+extern "js" fn with_dir_faults(
+  rules_json : String,
+  invoke : () -> Unit,
+) -> Unit =
+  #| (rulesJson, invoke) => {
+  #|   const fs = process.getBuiltinModule("node:fs");
+  #|   const path = process.getBuiltinModule("node:path");
+  #|   const rules = JSON.parse(rulesJson).map(r => ({
+  #|     target: path.resolve(r.target),
+  #|     op: r.op,
+  #|   }));
+  #|   const origReaddir = fs.readdirSync;
+  #|   try {
+  #|     fs.readdirSync = (targetPath, options) => {
+  #|       const resolved = path.resolve(String(targetPath));
+  #|       for (const rule of rules) {
+  #|         if (resolved === rule.target) {
+  #|           if (rule.op === "delete_on_enter") {
+  #|             fs.rmSync(resolved, { recursive: true, force: true });
+  #|             return origReaddir(targetPath, options);
+  #|           }
+  #|           const err = new Error("EACCES: permission denied, scandir '" + String(targetPath) + "'");
+  #|           err.code = "EACCES";
+  #|           throw err;
+  #|         }
+  #|       }
+  #|       return origReaddir(targetPath, options);
+  #|     };
+  #|     invoke();
+  #|   } finally {
+  #|     fs.readdirSync = origReaddir;
+  #|   }
+  #| }
+
+///|
+test "normalize CLI blocks zero-match data loss by default, rejects default masking, and warns on opt-in" {
+  let dir = create_batch_dir("exportdrift-norm-zero-")
+  errdefer remove_dir_recursive(dir)
+  let contract_json =
+    #|{"version":1,"delimiter":"comma","columns":[{"name":"id","aliases":[],"required":false}],"allow_extra":true,"enforce_order":false}
+  let contract_path = write_nested_bytes(
+    dir,
+    "contract.json",
+    @utf8.encode(contract_json),
+  )
+  let raw_csv = "product,price\napple,10\npear,22\n"
+  let in_path = write_nested_bytes(dir, "input.csv", @utf8.encode(raw_csv))
+  let out_path = node_join_path(dir, "output.csv")
+
+  // Exact reproduction: default normalize refuses zero-match output (exit 1) and never creates output.csv.
+  let blocked = command(
+    ["normalize", contract_path, in_path, "--out", out_path, "--json"],
+    1,
+  )
+  assert_false(path_exists(out_path))
+  assert_eq(count_stage_files(dir), 0)
+  let blocked_json = @json.parse(blocked.stdout, reject_duplicate_keys=true)
+  guard blocked_json is Object(obj) else { fail("expected JSON object") }
+  assert_eq(obj.get("normalized"), Some(Json::boolean(false)))
+  guard obj.get("error") is Some(String(err_msg)) else {
+    fail("expected error")
+  }
+  assert_true(err_msg.contains("zero_matched_columns"))
+  assert_true(err_msg.contains("--allow-zero-matches"))
+
+  // Configuring --default must NOT mask zero real matched columns.
+  let defaulted = command(
+    [
+      "normalize", contract_path, in_path, "--out", out_path, "--default", "id=FALLBACK",
+    ],
+    1,
+  )
+  assert_false(path_exists(out_path))
+  assert_true(defaulted.stdout.contains("zero_matched_columns"))
+
+  // Existing target file stays completely untouched when normalization fails.
+  let existing_out = write_nested_bytes(
+    dir,
+    "existing.csv",
+    @utf8.encode("keep-me\n"),
+  )
+  ignore(
+    command(["normalize", contract_path, in_path, "--out", existing_out], 2),
+  )
+  assert_eq(read_utf8_file(existing_out), "keep-me\n")
+
+  // Explicit --allow-zero-matches permits conversion with explicit data-loss warning.
+  let drop_out = node_join_path(dir, "drop-allowed.csv")
+  let drop_res = command(
+    [
+      "normalize", contract_path, in_path, "--out", drop_out, "--allow-zero-matches",
+      "--json",
+    ],
+    0,
+  )
+  let drop_stats : @drift.NormalizeStats = @json.from_json(
+    @json.parse(drop_res.stdout, reject_duplicate_keys=true),
+  )
+  assert_eq(drop_stats.mapped_columns, 0)
+  assert_eq(drop_stats.dropped_extra_columns, 2)
+  assert_false(drop_stats.warnings.is_empty())
+  assert_true(
+    drop_stats.warnings[0].contains("all 2 input column(s) were dropped"),
+  )
+
+  // Text mode surfaces WARNING lines when explicit --allow-zero-matches is used.
+  let text_out = node_join_path(dir, "text-allowed.csv")
+  let text_res = command(
+    [
+      "normalize", contract_path, in_path, "--out", text_out, "--extra", "keep",
+      "--allow-zero-matches",
+    ],
+    0,
+  )
+  assert_true(text_res.stdout.contains("WARNING:"))
+  assert_true(read_utf8_file(text_out).contains("id,product,price\n"))
+
+  // --extra reject with --allow-zero-matches still rejects undeclared columns (exit 1).
+  let reject_out = node_join_path(dir, "reject-zero.csv")
+  ignore(
+    command(
+      [
+        "normalize", contract_path, in_path, "--out", reject_out, "--extra", "reject",
+        "--allow-zero-matches",
+      ],
+      1,
+    ),
+  )
+  assert_false(path_exists(reject_out))
+
+  // --min-matched and --min-match-ratio count only real matched columns, not defaults.
+  let two_col_json =
+    #|{"version":1,"delimiter":"comma","columns":[{"name":"id","aliases":[],"required":false},{"name":"note","aliases":[],"required":false}],"allow_extra":true,"enforce_order":false}
+  let two_col_contract = write_nested_bytes(
+    dir,
+    "two-col.json",
+    @utf8.encode(two_col_json),
+  )
+  let partial_in = write_nested_bytes(
+    dir,
+    "partial.csv",
+    @utf8.encode("id,extra\n1,x\n"),
+  )
+  let min_fail_out = node_join_path(dir, "min-fail.csv")
+  let min_fail = command(
+    [
+      "normalize", two_col_contract, partial_in, "--out", min_fail_out, "--default",
+      "note=N/A", "--min-matched", "2",
+    ],
+    1,
+  )
+  assert_false(path_exists(min_fail_out))
+  assert_true(min_fail.stdout.contains("min_matched_columns"))
+
+  let ratio_fail_out = node_join_path(dir, "ratio-fail.csv")
+  let ratio_fail = command(
+    [
+      "normalize", two_col_contract, partial_in, "--out", ratio_fail_out, "--default",
+      "note=N/A", "--min-match-ratio", "0.75",
+    ],
+    1,
+  )
+  assert_false(path_exists(ratio_fail_out))
+  assert_true(ratio_fail.stdout.contains("min_match_ratio"))
+
+  let min_ok_out = node_join_path(dir, "min-ok.csv")
+  ignore(
+    command(
+      [
+        "normalize", two_col_contract, partial_in, "--out", min_ok_out, "--default",
+        "note=N/A", "--min-matched", "1", "--min-match-ratio", "0.5",
+      ],
+      0,
+    ),
+  )
+  assert_eq(read_utf8_file(min_ok_out), "id,note\n1,N/A\n")
+
+  // Source input remains untouched byte-for-byte.
+  assert_eq(read_utf8_file(in_path), raw_csv)
+  assert_eq(count_stage_files(dir), 0)
+  remove_dir_recursive(dir)
+}
+
+///|
+test "batch CLI isolates directory scan failures across all 9 real failure scenarios and recovers via retry" {
+  let dir = create_batch_dir("exportdrift-dir-faults-")
+  errdefer remove_dir_recursive(dir)
+  ignore(
+    write_nested_bytes(
+      dir,
+      "ok/valid.csv",
+      @utf8.encode("transaction_id,amount,settled_at\nP1,10,2026-12-01\n"),
+    ),
+  )
+  let single_bad = node_join_path(dir, "restricted")
+  ignore(
+    write_nested_bytes(
+      dir,
+      "restricted/hidden-bad.csv",
+      @utf8.encode("only_wrong_col\n1\n"),
+    ),
+  )
+  let nested_bad = node_join_path(dir, "deep/level1/locked")
+  ignore(
+    write_nested_bytes(
+      dir,
+      "deep/level1/locked/nested-bad.csv",
+      @utf8.encode("only_wrong_col\n2\n"),
+    ),
+  )
+  let vanish_dir = node_join_path(dir, "vanishing")
+  ignore(
+    write_nested_bytes(
+      dir,
+      "vanishing/temp.csv",
+      @utf8.encode("transaction_id,amount,settled_at\nP2,20,2026-12-01\n"),
+    ),
+  )
+
+  let parse_summary = fn(
+    stdout_text : String,
+  ) -> (@drift.BatchSummary, Array[@drift.ScanError]) raise {
+    let parsed = @json.parse(stdout_text, reject_duplicate_keys=true)
+    guard parsed is Object(root) else { fail("expected JSON object") }
+    guard root.get("summary") is Some(sj) else { fail("missing summary") }
+    guard root.get("scan_errors") is Some(sej) else {
+      fail("missing scan_errors")
+    }
+    (@json.from_json(sj), @json.from_json(sej))
+  }
+
+  // Scenario 1: Unreadable root directory -> exit 1, complete=false, scan_complete=false, root_read_error.
+  let root_rules = ToJson::to_json([
+    { "target": Json::string(dir), "op": Json::string("eacces") },
+  ]).stringify()
+  let mut s1_out = ""
+  with_dir_faults(root_rules, () => {
+    s1_out = try! command_in_process(["batch", payments, dir, "--json"], 1).stdout
+  })
+  let (s1, e1) = parse_summary(s1_out)
+  assert_eq(s1.scan_errors, 1)
+  assert_false(s1.scan_complete)
+  assert_false(s1.complete)
+  assert_true(s1.finished)
+  assert_eq(s1.empty_reason, Some("scan_failed"))
+  assert_eq(e1[0].path, ".")
+  assert_eq(e1[0].kind, "root_read_error")
+  assert_false(s1_out.contains(dir))
+
+  // Scenario 2 & 6: Single unreadable subdir mixed with valid files (and filter must NOT hide scan error!).
+  let single_rules = ToJson::to_json([
+    { "target": Json::string(single_bad), "op": Json::string("eacces") },
+  ]).stringify()
+  let report_file = node_join_path(dir, "scan-fail-report.json")
+  let mut s2_text = ""
+  with_dir_faults(single_rules, () => {
+    ignore(
+      try! command_in_process(
+        [
+          "batch", payments, dir, "--name", "valid*", "--json", "--out", report_file,
+        ],
+        1,
+      ),
+    )
+    s2_text = try! command_in_process(
+        ["batch", payments, dir, "--name", "valid*"],
+        1,
+      ).stdout
+  })
+  let s2_json = read_utf8_file(report_file)
+  let (s2, e2) = parse_summary(s2_json)
+  assert_eq(s2.compatible, 1)
+  assert_eq(s2.scan_errors, 1)
+  assert_false(s2.scan_complete)
+  assert_false(s2.complete)
+  assert_eq(e2[0].path, "restricted")
+  assert_eq(e2[0].kind, "directory_read_error")
+  assert_true(s2_text.contains("INCOMPLETE (directory scan errors)"))
+  assert_true(s2_text.contains("[DirectoryScanError]"))
+  assert_true(s2_text.contains("restricted"))
+
+  // Scenario 3: Multi-level nested unreadable directory.
+  let nested_rules = ToJson::to_json([
+    { "target": Json::string(nested_bad), "op": Json::string("eacces") },
+  ]).stringify()
+  let mut s3_out = ""
+  with_dir_faults(nested_rules, () => {
+    s3_out = try! command_in_process(["batch", payments, dir, "--json"], 1).stdout
+  })
+  let (s3, e3) = parse_summary(s3_out)
+  assert_eq(s3.scan_errors, 1)
+  assert_false(s3.complete)
+  assert_eq(e3[0].path, "deep/level1/locked")
+  assert_eq(e3[0].kind, "directory_read_error")
+
+  // Scenario 4: Multiple unreadable directories simultaneously -> sibling ok/ still checked.
+  let multi_rules = ToJson::to_json([
+    { "target": Json::string(single_bad), "op": Json::string("eacces") },
+    { "target": Json::string(nested_bad), "op": Json::string("eacces") },
+  ]).stringify()
+  let mut s4_out = ""
+  with_dir_faults(multi_rules, () => {
+    s4_out = try! command_in_process(["batch", payments, dir, "--json"], 1).stdout
+  })
+  let (s4, e4) = parse_summary(s4_out)
+  assert_eq(s4.scan_errors, 2)
+  assert_true(s4.compatible >= 1)
+  assert_false(s4.complete)
+  assert_eq(e4.map(fn(x) { x.path }), ["deep/level1/locked", "restricted"])
+
+  // Scenario 5: Directory deleted mid-scan -> recorded as directory_missing, exit 1.
+  let vanish_rules = ToJson::to_json([
+    {
+      "target": Json::string(vanish_dir),
+      "op": Json::string("delete_on_enter"),
+    },
+  ]).stringify()
+  let mut s5_out = ""
+  with_dir_faults(vanish_rules, () => {
+    s5_out = try! command_in_process(["batch", payments, dir, "--json"], 1).stdout
+  })
+  let (s5, e5) = parse_summary(s5_out)
+  assert_eq(s5.scan_errors, 1)
+  assert_false(s5.complete)
+  assert_eq(e5[0].path, "vanishing")
+  assert_eq(e5[0].kind, "directory_missing")
+
+  // Scenario 7 & 9: All directories unreadable vs genuinely empty directory.
+  let all_fail_dir = create_batch_dir("exportdrift-all-unreadable-")
+  errdefer remove_dir_recursive(all_fail_dir)
+  let sub_a = create_empty_subdir(all_fail_dir, "a")
+  let sub_b = create_empty_subdir(all_fail_dir, "b")
+  let all_fail_rules = ToJson::to_json([
+    { "target": Json::string(sub_a), "op": Json::string("eacces") },
+    { "target": Json::string(sub_b), "op": Json::string("eacces") },
+  ]).stringify()
+  let mut s7_out = ""
+  with_dir_faults(all_fail_rules, () => {
+    s7_out = try! command_in_process(
+        ["batch", payments, all_fail_dir, "--json"],
+        1,
+      ).stdout
+  })
+  let (s7, _) = parse_summary(s7_out)
+  assert_eq(s7.scan_errors, 2)
+  assert_eq(s7.total_selected, 0)
+  assert_false(s7.complete)
+  assert_eq(s7.empty_reason, Some("scan_failed"))
+
+  // Scenario 9: Genuinely empty directory (lenient -> exit 0, complete=true, empty_directory; strict -> exit 1, empty_failed=true).
+  let empty_dir = create_batch_dir("exportdrift-truly-empty-")
+  errdefer remove_dir_recursive(empty_dir)
+  let empty_lenient = command(["batch", payments, empty_dir, "--json"], 0).stdout
+  let (s9_l, _) = parse_summary(empty_lenient)
+  assert_true(s9_l.complete)
+  assert_true(s9_l.scan_complete)
+  assert_eq(s9_l.scan_errors, 0)
+  assert_false(s9_l.empty_failed)
+  assert_eq(s9_l.empty_reason, Some("empty_directory"))
+
+  // Scenario 8: Directory recovers -> retry rescans failed directory, catches hidden-bad.csv, then passes after repair.
+  let retry_report_2 = node_join_path(dir, "retry-after-recovery.json")
+  let recovery_fail_report = node_join_path(dir, "restricted-fail-report.json")
+  // Create a report where restricted/ failed without --name filter so hidden-bad.csv is in scope.
+  with_dir_faults(single_rules, () => {
+    ignore(
+      try! command_in_process(
+        [
+          "batch", payments, dir, "--exclude-path", "deep/**", "--json", "--out",
+          recovery_fail_report,
+        ],
+        1,
+      ),
+    )
+  })
+  // Now restricted/ is readable again -> --retry-from rescans restricted/ and catches hidden-bad.csv (exit 1).
+  ignore(
+    command(
+      [
+        "batch", payments, dir, "--retry-from", recovery_fail_report, "--json", "--out",
+        retry_report_2,
+      ],
+      1,
+    ),
+  )
+  let (s8_fail, e8_fail) = parse_summary(read_utf8_file(retry_report_2))
+  assert_eq(s8_fail.scan_errors, 0)
+  assert_true(s8_fail.scan_complete)
+  assert_eq(s8_fail.incompatible, 1)
+  assert_true(e8_fail.is_empty())
+
+  // Repair restricted/hidden-bad.csv and retry from retry_report_2 -> exit 0, clearly marked subset retry.
+  ignore(
+    write_nested_bytes(
+      dir,
+      "restricted/hidden-bad.csv",
+      @utf8.encode("transaction_id,amount,settled_at\nP9,99,2026-12-01\n"),
+    ),
+  )
+  let s8_pass = command(
+      ["batch", payments, dir, "--retry-from", retry_report_2],
+      0,
+    ).stdout
+  assert_true(s8_pass.contains("Batch retry PASSED (failed subset only"))
+
+  remove_dir_recursive(empty_dir)
+  remove_dir_recursive(all_fail_dir)
+  remove_dir_recursive(dir)
+}
+
+///|
+test "diff CLI blocks allow_extra alias ambiguity under --fail-on-review and passes provably safe diffs" {
+  let old_loose_json =
+    #|{"version":1,"delimiter":"comma","columns":[{"name":"id","aliases":[],"required":true}],"allow_extra":true,"enforce_order":false}
+  let new_loose_json =
+    #|{"version":1,"delimiter":"comma","columns":[{"name":"id","aliases":["order_id"],"required":true}],"allow_extra":true,"enforce_order":false}
+  let old_loose = fixture("diff-repro-old.json", old_loose_json)
+  let new_loose = fixture("diff-repro-new.json", new_loose_json)
+  let csv = fixture("diff-repro.csv", "id,order_id\n1,2\n")
+
+  // Cross-check real CSV against old (pass) and new (fail with ambiguous_column).
+  ignore(command(["check", old_loose, csv], 0))
+  let bad_check = command(["check", new_loose, csv], 1)
+  assert_true(bad_check.stdout.contains("ambiguous_column"))
+
+  // Diff must classify as ManualReview (NOT Compatible), and --fail-on-review must exit 1.
+  let diff_json_out = command(["diff", old_loose, new_loose, "--json"], 0).stdout
+  let diff_val : @drift.ContractDiff = @json.from_json(
+    @json.parse(diff_json_out, reject_duplicate_keys=true),
+  )
+  assert_eq(diff_val.summary.overall_impact, ManualReview)
+  assert_true(diff_val.needs_review())
+  ignore(command(["diff", old_loose, new_loose, "--fail-on-review"], 1))
+  ignore(
+    command(["diff", old_loose, new_loose, "--direction", "downstream"], 1),
+  )
+
+  // When allow_extra=false, adding an alias is provably Compatible even with --fail-on-review.
+  let old_closed_json =
+    #|{"version":1,"delimiter":"comma","columns":[{"name":"id","aliases":[],"required":true}],"allow_extra":false,"enforce_order":false}
+  let new_closed_json =
+    #|{"version":1,"delimiter":"comma","columns":[{"name":"id","aliases":["order_id"],"required":true}],"allow_extra":false,"enforce_order":false}
+  let old_closed = fixture("diff-closed-old.json", old_closed_json)
+  let new_closed = fixture("diff-closed-new.json", new_closed_json)
+  let closed_out = command(
+      ["diff", old_closed, new_closed, "--fail-on-review", "--json"],
+      0,
+    ).stdout
+  let closed_diff : @drift.ContractDiff = @json.from_json(
+    @json.parse(closed_out, reject_duplicate_keys=true),
+  )
+  assert_eq(closed_diff.summary.overall_impact, Compatible)
+}
+
+///|
+test "batch CLI enforces empty-task protection and retry report integrity, binding, and privacy" {
+  let dir = create_batch_dir("exportdrift-empty-retry-")
+  errdefer remove_dir_recursive(dir)
+  ignore(write_nested_bytes(dir, "readme.txt", @utf8.encode("not a csv\n")))
+
+  // 1. no_matching_files: lenient passes with reason; --fail-on-empty and --strict exit 1.
+  let no_ext_lenient = command(["batch", payments, dir, "--json"], 0).stdout
+  assert_true(
+    no_ext_lenient.contains("\"empty_reason\": \"no_matching_files\""),
+  )
+  let no_ext_fail = command(
+      ["batch", payments, dir, "--fail-on-empty", "--json"],
+      1,
+    ).stdout
+  assert_true(no_ext_fail.contains("\"empty_failed\": true"))
+  ignore(command(["batch", payments, dir, "--strict"], 1))
+
+  // 2. all_filtered_out: CSV exists, filter excludes all -> --fail-on-empty and --strict exit 1.
+  ignore(
+    write_nested_bytes(
+      dir,
+      "ok.csv",
+      @utf8.encode("transaction_id,amount,settled_at\nP1,10,2026-12-01\n"),
+    ),
+  )
+  let filtered_out = command(
+      ["batch", payments, dir, "--name", "nope-*", "--strict", "--json"],
+      1,
+    ).stdout
+  assert_true(filtered_out.contains("\"empty_reason\": \"all_filtered_out\""))
+  assert_true(filtered_out.contains("\"empty_failed\": true"))
+
+  // 3. Generate a genuine v2 failed report and verify privacy (no absolute host dir path).
+  ignore(write_nested_bytes(dir, "bad.csv", @utf8.encode("wrong_col\n1\n")))
+  let good_report_path = node_join_path(dir, "v2-failed.json")
+  ignore(
+    command(["batch", payments, dir, "--json", "--out", good_report_path], 1),
+  )
+  let good_report_json = read_utf8_file(good_report_path)
+  assert_false(good_report_json.contains(dir))
+  assert_true(good_report_json.contains("\"report_version\": 2"))
+
+  // 4. Reject contract change during retry (exit 2).
+  let other_contract_json =
+    #|{"version":1,"delimiter":"comma","columns":[{"name":"id","aliases":[],"required":true}],"allow_extra":false,"enforce_order":false}
+  let other_contract = fixture("other-contract.json", other_contract_json)
+  let contract_changed = command(
+    ["batch", other_contract, dir, "--retry-from", good_report_path],
+    2,
+  )
+  assert_true(contract_changed.stderr.contains("contract changed"))
+
+  // 5. Reject policy change during retry (exit 2).
+  let policy_changed = command(
+    ["batch", payments, dir, "--retry-from", good_report_path, "--strict"],
+    2,
+  )
+  assert_true(policy_changed.stderr.contains("policy changed"))
+
+  // 6. Reject cancelled / tampered / zero-failure / path-escaping / duplicate-path historical reports.
+  let cancelled_json =
+    #|{"report_version":1,"summary":{"total_discovered":2,"total_selected":2,"processed":0,"compatible":0,"incompatible":0,"parse_errors":0,"read_errors":0,"complete":false,"cancelled":true},"results":[]}
+  let cancelled_report = write_nested_bytes(
+    dir,
+    "cancelled.json",
+    @utf8.encode(cancelled_json),
+  )
+  assert_true(
+    command(["batch", payments, dir, "--retry-from", cancelled_report], 2).stderr.contains(
+      "cancelled",
+    ),
+  )
+
+  let zero_fail_json =
+    #|{"report_version":1,"summary":{"total_discovered":1,"total_selected":1,"processed":1,"compatible":1,"incompatible":0,"parse_errors":0,"read_errors":0,"complete":true,"cancelled":false},"results":[{"path":"ok.csv","status":"Compatible"}]}
+  let zero_fail_report = write_nested_bytes(
+    dir,
+    "all-ok-report.json",
+    @utf8.encode(zero_fail_json),
+  )
+  assert_true(
+    command(["batch", payments, dir, "--retry-from", zero_fail_report], 2).stderr.contains(
+      "no failed files",
+    ),
+  )
+
+  let escape_json =
+    #|{"report_version":1,"summary":{"total_discovered":1,"total_selected":1,"processed":1,"compatible":0,"incompatible":1,"parse_errors":0,"read_errors":0,"complete":true,"cancelled":false},"results":[{"path":"../secret.csv","status":"Incompatible"}]}
+  let escape_report = write_nested_bytes(
+    dir,
+    "escape-report.json",
+    @utf8.encode(escape_json),
+  )
+  assert_true(
+    command(["batch", payments, dir, "--retry-from", escape_report], 2).stderr.contains(
+      "escape",
+    ),
+  )
+
+  let tampered_json =
+    #|{"report_version":1,"summary":{"total_discovered":1,"total_selected":1,"processed":1,"compatible":1,"incompatible":0,"parse_errors":0,"read_errors":0,"complete":true,"cancelled":false},"results":[{"path":"bad.csv","status":"Incompatible"}]}
+  let tampered_report = write_nested_bytes(
+    dir,
+    "tampered-report.json",
+    @utf8.encode(tampered_json),
+  )
+  assert_true(
+    command(["batch", payments, dir, "--retry-from", tampered_report], 2).stderr.contains(
+      "do not match",
+    ),
+  )
+
+  // 7. Legacy v1 report works in lenient mode, rejected under --strict.
+  let legacy_v1_json =
+    #|{"summary":{"total_discovered":2,"total_selected":2,"processed":2,"compatible":1,"incompatible":1,"parse_errors":0,"read_errors":0,"complete":true,"cancelled":false},"results":[{"path":"ok.csv","status":"Compatible"},{"path":"bad.csv","status":"Incompatible"}]}
+  let legacy_v1 = write_nested_bytes(
+    dir,
+    "legacy-v1.json",
+    @utf8.encode(legacy_v1_json),
+  )
+  assert_true(
+    command(["batch", payments, dir, "--retry-from", legacy_v1, "--strict"], 2).stderr.contains(
+      "legacy batch report",
+    ),
+  )
+  ignore(command(["batch", payments, dir, "--retry-from", legacy_v1], 1))
+  remove_dir_recursive(dir)
+}
+
+///|
+test "CLI validates missing values, flag swallowing, duplicates, conflicts, and hyphenated values across all 5 subcommands" {
+  let dir = create_batch_dir("exportdrift-cli-args-")
+  errdefer remove_dir_recursive(dir)
+  let ok_csv = write_nested_bytes(
+    dir,
+    "ok.csv",
+    @utf8.encode("transaction_id,amount,settled_at\nP1,10,2026-12-01\n"),
+  )
+  let hyphen_csv = write_nested_bytes(
+    dir,
+    "-hyphen.csv",
+    @utf8.encode("transaction_id,amount,settled_at\nP2,20,2026-12-01\n"),
+  )
+  let never_out = node_join_path(dir, "must-not-exist.csv")
+
+  // 1. Exact reproduction: --name missing value must NOT swallow --strict!
+  let swallowed = command(
+    ["batch", payments, dir, "--name", "--strict", "--json"],
+    2,
+  )
+  assert_true(swallowed.stderr.contains("missing value for --name"))
+  assert_true(swallowed.stderr.contains("--strict"))
+
+  // 2. Missing/empty/swallowed values across all subcommands.
+  ignore(command(["check", payments, ok_csv, "--min-matched", "--json"], 2))
+  ignore(command(["check", payments, ok_csv, "--min-matched", ""], 2))
+  ignore(command(["check", payments, ok_csv, "--min-match-ratio", "-0.5"], 2))
+  ignore(command(["batch", payments, dir, "--out", "--json"], 2))
+  ignore(command(["batch", payments, dir, "--ext", ""], 2))
+  ignore(command(["diff", payments, payments, "--direction", "--json"], 2))
+  ignore(command(["diff", payments, payments, "--out", ""], 2))
+  ignore(command(["normalize", payments, ok_csv, "--out", "--json"], 2))
+  ignore(
+    command(
+      ["normalize", payments, ok_csv, "--out", never_out, "--extra", "--strict"],
+      2,
+    ),
+  )
+  ignore(
+    command(
+      ["normalize", payments, ok_csv, "--out", never_out, "--default", "=val"],
+      2,
+    ),
+  )
+  // No output file may ever be created when argument parsing fails.
+  assert_false(path_exists(never_out))
+
+  // 3. Duplicate non-repeatable options and inline values on boolean flags.
+  ignore(command(["check", payments, ok_csv, "--strict", "--strict"], 2))
+  ignore(command(["check", payments, ok_csv, "--json=true"], 2))
+  ignore(
+    command(["batch", payments, dir, "--fail-on-empty", "--fail-on-empty"], 2),
+  )
+  ignore(
+    command(
+      [
+        "diff", payments, payments, "--direction", "existing", "--direction", "downstream",
+      ],
+      2,
+    ),
+  )
+  ignore(
+    command(
+      [
+        "normalize", payments, ok_csv, "--out", never_out, "--default", "note=a",
+        "--default", "note=b",
+      ],
+      2,
+    ),
+  )
+  assert_false(path_exists(never_out))
+
+  // 4. Mutually exclusive options conflict cleanly with exit 2.
+  let conflict_zero = command(
+    ["check", payments, ok_csv, "--no-zero-matches", "--allow-zero-matches"],
+    2,
+  )
+  assert_true(conflict_zero.stderr.contains("conflicting options"))
+
+  let conflict_retry = command(
+    ["batch", payments, dir, "--retry-from", "report.json", "--name", "*.csv"],
+    2,
+  )
+  assert_true(conflict_retry.stderr.contains("conflicting options"))
+
+  // 5. Snapshot rejects unknown flags and empty paths, supports `--` for hyphenated filenames.
+  ignore(command(["snapshot", "--json", ok_csv], 2))
+  ignore(command(["snapshot", ""], 2))
+  let snap_hyphen = command(["snapshot", "--", hyphen_csv], 0)
+  assert_true(snap_hyphen.stdout.contains("\"transaction_id\""))
+
+  // 6. `--opt=value` handles hyphen-prefixed patterns cleanly and repeatable filters still work.
+  let hyphen_batch = command(
+    ["batch", payments, dir, "--name=-*.csv", "--ext", ".csv", "--json"],
+    0,
+  )
+  assert_true(hyphen_batch.stdout.contains("-hyphen.csv"))
+  assert_true(hyphen_batch.stdout.contains("\"compatible\": 1"))
+
+  // 7. `--` handles hyphen-prefixed positional filenames in check & normalize.
+  ignore(command(["check", "--strict", "--", payments, hyphen_csv], 0))
+  let norm_out = node_join_path(dir, "norm-ok.csv")
+  ignore(
+    command(
+      [
+        "normalize",
+        "--out=" + norm_out,
+        "--default=note=-N/A",
+        "--",
+        payments,
+        hyphen_csv,
+      ],
+      0,
+    ),
+  )
+  assert_true(read_utf8_file(norm_out).contains(",-N/A\n"))
+
+  // 8. Additional option validation edges: numeric overflow, invalid enums, missing --out,
+  //    empty positional paths, CRLF+BOM normalize, --ext *, --exclude-name, and --progress.
+  ignore(
+    command(["check", payments, ok_csv, "--min-matched", "999999999999"], 2),
+  )
+  ignore(command(["check", payments, ok_csv, "--min-matched", "abc"], 2))
+  ignore(command(["check", payments, ok_csv, "--min-match-ratio", "abc"], 2))
+  ignore(command(["check", payments, ok_csv, "--min-match-ratio", "1.5"], 2))
+  ignore(command(["check", "", ok_csv], 2))
+  ignore(command(["batch", "", dir], 2))
+  ignore(command(["diff", "", payments], 2))
+  ignore(command(["diff", payments, payments, "--unknown"], 2))
+  ignore(command(["normalize", payments, ok_csv], 2))
+  ignore(
+    command(
+      ["normalize", payments, ok_csv, "--out", never_out, "--line-ending", "cr"],
+      2,
+    ),
+  )
+  ignore(
+    command(
+      ["normalize", payments, ok_csv, "--out", never_out, "--extra", "merge"],
+      2,
+    ),
+  )
+  ignore(
+    command(
+      [
+        "normalize", payments, ok_csv, "--out", never_out, "--default", "noequals",
+      ],
+      2,
+    ),
+  )
+  ignore(command(["snapshot", ok_csv, "comma", "extra"], 2))
+  assert_false(path_exists(never_out))
+
+  // Valid --ext *, --exclude-name, --line-ending crlf --bom, and --progress paths.
+  let crlf_out = node_join_path(dir, "crlf-bom.csv")
+  ignore(
+    command(
+      [
+        "normalize", payments, ok_csv, "--out", crlf_out, "--line-ending", "crlf",
+        "--bom",
+      ],
+      0,
+    ),
+  )
+  assert_true(read_utf8_file(crlf_out).has_prefix("\u{feff}transaction_id"))
+  let all_ext = command(
+    [
+      "batch", payments, dir, "--ext", "*", "--exclude-name", "norm-*", "--exclude-name",
+      "crlf-*", "--json",
+    ],
+    0,
+  )
+  assert_true(all_ext.stdout.contains("\"compatible\": 2"))
+  let prog_argv = ToJson::to_json([
+    "batch", payments, dir, "--name", "ok.csv", "--progress",
+  ]).stringify()
+  let prog_out = capture_in_process(() => execute(prog_argv), (
+    status,
+    stdout,
+    stderr,
+  ) => { status, stdout, stderr, })
+  assert_eq(prog_out.status, 0)
+  assert_true(prog_out.stderr.contains("[1/1] compatible ok.csv"))
+
+  remove_dir_recursive(dir)
+}

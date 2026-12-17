@@ -1,5 +1,25 @@
 # 更新日志
 
+## 0.6.0 (2026-12-17)
+
+### 专项缺陷修复与安全加固
+- **P0：修复 `normalize` 零匹配导致有效数据全部静默丢弃的问题**：
+  - 新增 `CheckPolicy::normalize_default()`（`allow_zero_matches: false`），`CsvNormalizer::new`、`PreparedContract::normalize_csv` 与 `normalize` CLI 默认拒绝零规范列匹配的 CSV（退出码 `1`，不创建输出或残留暂存文件，不触碰源文件与已有目标文件）。
+  - 严格区分真实匹配列（`mapped_columns`）与默认值填充列（`defaulted_columns`），禁止 `--default` 掩盖零匹配或虚增 `--min-matched` / `--min-match-ratio`。
+  - 支持显式 `--allow-zero-matches` 兼容选项，并在 `NormalizeStats.warnings` 及文本输出 `WARNING:` 中明确提示潜在数据丢失风险；在 `--json` 下遇到漂移阻断时输出结构化 JSON 错误。
+- **P0：修复目录读取失败导致 `batch` 误报全部通过的问题**：
+  - 新增 `ScanError`、`BatchOptions`、`BatchMetadata` 与 `PreparedContract::check_batch_with_options`，将根目录/子目录读取失败及扫描中途目录缺失纳入 `scan_errors`（保留相对路径并对宿主绝对路径脱敏），绝不因任何文件筛选规则静默遗漏。
+  - 在 `BatchSummary` 中明确分离执行完成（`finished`）、扫描覆盖完整（`scan_complete`）与综合完整（`complete`），存在任意目录扫描错误时 `all_compatible()` 严格返回 `false`、CLI 返回退出码 `1`，并支持通过 `--retry-from` 定向重扫恢复后的失败目录。
+- **P0：修复 `diff` 在 `allow_extra=true` 下错误判定 `Compatible` 的健全性问题**：
+  - 系统修订 `ExistingExports` 与 `DownstreamConsumer` 双方向中字段增删、重命名、别名增删与 `allow_extra`/`enforce_order` 的交互判定：当 `allow_extra=true` 导致历史或新增额外列可能与新别名/新列发生 `ambiguous_column` 或 `order_changed` 冲突时判定为 `ManualReview`（`--fail-on-review` 退出码 `1`），当 `allow_extra=false` 等可证明安全场景继续保持 `Compatible`。
+  - 补充 704 组双方向穷举组合健全性属性测试与真实 CSV 交叉验证，确保所有 `Compatible` 结论在测试表头空间内 100% 保持原合法输入兼容。
+- **P1：修复空巡检与不完整历史报告重试误放行的问题**：
+  - 新增 `--fail-on-empty`（严格模式默认开启），在 `summary.empty_reason` 中精确区分 `empty_directory`、`no_matching_files`、`all_filtered_out` 与 `scan_failed`。
+  - 批量报告升级为 schema v2（含确定性 128 位契约指纹 `Contract::fingerprint()`、策略、筛选范围与执行模式，不含本机绝对路径），新增 `parse_retry_report` 校验报告版本、计数一致性、未取消/已完成状态、非空失败集、相对路径安全性（防绝对路径与 `..` 越界）及契约/策略绑定，清晰区分失败子集复检通过与全目录巡检通过，同时向后兼容旧版 v1 报告（严格模式下拒绝无绑定旧报告）。
+- **P1：修复 CLI 参数缺失吞噬 `--strict` 等标志的问题**：
+  - 为 `snapshot`、`check`、`batch`、`diff`、`normalize` 五个子命令实现统一严格参数解析器，拒绝缺失参数值、空字符串、非法数值、空格分隔后吞噬选项标志、不可重复选项重复出现、重复同列 `--default`、布尔标志非法 `=val` 以及互斥选项冲突（`--no-zero-matches` vs `--allow-zero-matches`、`--retry-from` vs 显式筛选参数），统一返回退出码 `2` 且解析失败时不创建任何文件。
+  - 支持 `--option=<value>` 传递连字符开头的值，以及 `--` 终止选项解析以支持连字符开头的位置文件名。
+
 ## 0.5.0 (2026-12-17)
 
 ### 新增与修复（防误放行加固）

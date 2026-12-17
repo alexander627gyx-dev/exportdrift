@@ -225,3 +225,70 @@ test "batch and normalize enforce the exact same CheckPolicy semantics as single
   }
   assert_true(norm_err is Err(@exportdrift.IncompatibleHeader(_)))
 }
+
+///|
+test "policy checks tab/comma delimiter mismatches, strict contract edge-whitespace, and audit diagnostics" {
+  // Semicolon contract receiving comma-delimited CSV triggers suspected_delimiter_mismatch for comma.
+  let semi_json =
+    #|{"version":1,"delimiter":"semicolon","allow_extra":true,"enforce_order":false,
+    #| "columns":[{"name":"id","aliases":[],"required":false},{"name":"amount","aliases":[],"required":false}]}
+  let semi_c = @exportdrift.PreparedContract::parse(semi_json)
+  let comma_rep = semi_c.check_csv_with_policy(
+    "id,amount\n1,2\n",
+    @exportdrift.CheckPolicy::strict(),
+  )
+  assert_false(comma_rep.compatible)
+  assert_true(
+    comma_rep.issues.any(fn(i) {
+      i.code == "suspected_delimiter_mismatch" && i.name == "comma"
+    }),
+  )
+  // Comma contract receiving tab-delimited CSV triggers suspected_delimiter_mismatch for tab.
+  let comma_c = loose_optional_contract()
+  let tab_rep = comma_c.check_csv_with_policy(
+    "transaction_id\tamount\tsettled_at\n1\t2\t3\n",
+    @exportdrift.CheckPolicy::strict(),
+  )
+  assert_false(tab_rep.compatible)
+  assert_true(
+    tab_rep.issues.any(fn(i) {
+      i.code == "suspected_delimiter_mismatch" && i.name == "tab"
+    }),
+  )
+  // Strict contract rejects edge-whitespace aliases and invisible chars in aliases.
+  let ws_alias =
+    #|{"version":1,"delimiter":"comma","allow_extra":false,"enforce_order":false,
+    #| "columns":[{"name":"id","aliases":[" id "],"required":true}]}
+  assert_true(
+    (Ok(@exportdrift.parse_contract_strict(ws_alias)) catch { e => Err(e) })
+    is Err(@exportdrift.InvalidContract(_)),
+  )
+  let audit_ws = @exportdrift.audit_contract_json(ws_alias)
+  assert_true(audit_ws.any(fn(d) { d.code == "edge_whitespace_in_contract" }))
+  // audit_contract_json flags column-level typos and malformed JSON raises error.
+  let col_unknown =
+    #|{"version":1,"delimiter":"comma","allow_extra":false,"enforce_order":false,
+    #| "columns":[{"name":"id","aliases":[],"required":true,"owner":"ops"}]}
+  let audit_col = @exportdrift.audit_contract_json(col_unknown)
+  assert_true(
+    audit_col.any(fn(d) {
+      d.code == "unknown_contract_field" && d.pointer == "/columns/0/owner"
+    }),
+  )
+  assert_true(
+    (Ok(@exportdrift.audit_contract_json("{bad")) catch { e => Err(e) })
+    is Err(_),
+  )
+  // NaN ratio raises InvalidPolicy.
+  assert_true(
+    (Ok(
+      comma_c.check_header_with_policy(["transaction_id"], {
+        ..@exportdrift.CheckPolicy::default(),
+        min_match_ratio: Some(0.0 / 0.0),
+      }),
+    ) catch {
+      e => Err(e)
+    })
+    is Err(@exportdrift.InvalidPolicy(_)),
+  )
+}

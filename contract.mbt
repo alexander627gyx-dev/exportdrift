@@ -130,6 +130,50 @@ pub fn PreparedContract::contract(self : PreparedContract) -> Contract {
 }
 
 ///|
+fn hex_u64(value : UInt64) -> String {
+  let digits : FixedArray[Char] = [
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+  ]
+  let buf = StringBuilder()
+  for shift = 60; shift >= 0; shift = shift - 4 {
+    let nibble = ((value >> shift) & 0xfUL).to_int()
+    buf.write_char(digits[nibble])
+  }
+  buf.to_string()
+}
+
+///|
+fn fnv1a_64(text : String, seed : UInt64) -> UInt64 {
+  let mut hash = seed
+  for ch in text {
+    let code = ch.to_int().to_uint64()
+    hash = hash ^ (code & 0xffUL)
+    hash = hash * 1099511628211UL
+    hash = hash ^ ((code >> 8) & 0xffUL)
+    hash = hash * 1099511628211UL
+    hash = hash ^ ((code >> 16) & 0xffUL)
+    hash = hash * 1099511628211UL
+  }
+  hash
+}
+
+///|
+/// Compute a deterministic 128-bit hexadecimal fingerprint of a contract's
+/// canonical semantic structure (independent of JSON whitespace or formatting).
+pub fn Contract::fingerprint(self : Contract) -> String {
+  let canonical = self.to_json().stringify()
+  let h1 = fnv1a_64(canonical, 14695981039346656037UL)
+  let h2 = fnv1a_64("ed:" + canonical, 12638153115695167455UL)
+  hex_u64(h1) + hex_u64(h2)
+}
+
+///|
+/// Return the deterministic fingerprint of the validated contract.
+pub fn PreparedContract::fingerprint(self : PreparedContract) -> String {
+  self.contract.fingerprint()
+}
+
+///|
 fn Contract::prepare(self : Contract) -> PreparedContract raise ContractError {
   if self.version != 1 {
     raise InvalidContract("only contract version 1 is supported")

@@ -88,6 +88,7 @@ pub(all) struct NormalizeStats {
   dropped_extra_columns : Int32
   output_delimiter : String
   output_headers : Array[String]
+  warnings : Array[String]
 }
 
 ///|
@@ -127,7 +128,13 @@ pub fn NormalizeError::description(self : NormalizeError) -> String {
       let codes = report.issues
         .filter(fn(i) { i.blocking })
         .map(fn(i) { i.code })
-      "incompatible CSV header: " + codes.join(", ")
+      if codes.contains("zero_matched_columns") {
+        "incompatible CSV header: " +
+        codes.join(", ") +
+        " (no input columns matched declared contract fields; refusing to drop input data — pass --allow-zero-matches to override)"
+      } else {
+        "incompatible CSV header: " + codes.join(", ")
+      }
     }
     RejectedExtraColumns(names) =>
       "extra columns rejected by policy: " +
@@ -424,6 +431,7 @@ struct CsvNormalizer {
   mut dropped_extra_columns : Int32
   mut data_rows : Int32
   mut buffered_chars : Int32
+  mut warnings : Array[String]
   mut out_buf : StringBuilder
 }
 
@@ -431,7 +439,7 @@ struct CsvNormalizer {
 pub fn CsvNormalizer::new(
   prepared : PreparedContract,
   options~ : NormalizeOptions = NormalizeOptions::default(),
-  policy~ : CheckPolicy = CheckPolicy::default(),
+  policy~ : CheckPolicy = CheckPolicy::normalize_default(),
 ) -> CsvNormalizer raise NormalizeError {
   policy.validate() catch {
     InvalidPolicy(msg) => raise InvalidPolicyOption(msg)
@@ -466,6 +474,7 @@ pub fn CsvNormalizer::new(
     dropped_extra_columns: 0,
     data_rows: 0,
     buffered_chars: 0,
+    warnings: [],
     out_buf: StringBuilder(),
   }
 }
@@ -574,6 +583,20 @@ pub fn CsvNormalizer::feed(
       self.defaulted_columns = defaulted_count
       self.kept_extra_columns = kept_extras
       self.dropped_extra_columns = dropped_extras
+      let warnings : Array[String] = []
+      // Explicitly warn whenever zero-match normalization was opted into.
+      if mapped_count == 0 {
+        if kept_extras == 0 && dropped_extras > 0 {
+          warnings.push(
+            "zero canonical columns matched and all \{dropped_extras} input column(s) were dropped (allow_zero_matches=true); output contains only default/empty values",
+          )
+        } else {
+          warnings.push(
+            "zero canonical columns matched (allow_zero_matches=true); no input column mapped to contract fields (defaults filled for \{defaulted_count} column(s), kept \{kept_extras} extra column(s))",
+          )
+        }
+      }
+      self.warnings = warnings
       self.initialized = true
 
       if self.options.write_bom {
@@ -637,16 +660,19 @@ pub fn CsvNormalizer::stats(self : CsvNormalizer) -> NormalizeStats {
     dropped_extra_columns: self.dropped_extra_columns,
     output_delimiter: delimiter_name(self.out_delimiter),
     output_headers: self.output_headers,
+    warnings: self.warnings,
   }
 }
 
 ///|
 /// Convenience helper to normalize a complete in-memory CSV string in one call.
+/// Defaults to `CheckPolicy::normalize_default()` which blocks zero-match inputs
+/// so unrelated data is never silently discarded.
 pub fn PreparedContract::normalize_csv(
   self : PreparedContract,
   csv : String,
   options~ : NormalizeOptions = NormalizeOptions::default(),
-  policy~ : CheckPolicy = CheckPolicy::default(),
+  policy~ : CheckPolicy = CheckPolicy::normalize_default(),
 ) -> (String, NormalizeStats) raise NormalizeError {
   let normalizer = CsvNormalizer::new(self, options~, policy~)
   let out = StringBuilder()

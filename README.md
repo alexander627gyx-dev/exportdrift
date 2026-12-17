@@ -76,17 +76,20 @@ moon run --target js cmd/exportdrift -- normalize examples/payments-contract.jso
 exportdrift batch <contract.json> <dir> \
   [--ext <ext>] [--name <glob>] [--exclude-name <glob>] \
   [--path <glob>] [--exclude-path <glob>] \
-  [--retry-from <report.json>] [--out <file>] [--progress] [--json]
+  [--retry-from <report.json>] [--fail-on-empty] \
+  [--out <file>] [--progress] [--strict] [--json]
 ```
 
 - `--ext <ext>`：按扩展名筛选（大小写不敏感，可重复，默认 `.csv`；传入 `*` 表示不限扩展名）。
 - `--name` / `--exclude-name`：按文件名 Glob 规则（`*`, `?`）包含或排除（可重复）。
 - `--path` / `--exclude-path`：按相对 POSIX 路径 Glob 规则（`*`, `?`, `**`）包含或排除（可重复）。
-- `--retry-from <report.json>`：读取上一次保存的批量 JSON 报告，仅重新检查其中的非兼容、解析失败和读取失败文件。
-- `--out <file>`：仅当整个批次完整完成且未取消时，经同目录临时文件暂存并原子发布到目标路径；默认禁止覆盖已有文件。
+- `--fail-on-empty`：筛选结果为 0 个文件时返回退出码 `1` 并标记 `empty_failed: true`（开启 `--strict` 时自动启用）。报告中通过 `empty_reason` 明确区分 `empty_directory`、`no_matching_files`、`all_filtered_out` 与 `scan_failed`。
+- **目录读取失败隔离（0.6.0 加固）**：根目录或子目录读取失败（如权限不足、扫描中途目录被删除）会作为 `scan_errors`（相对路径与脱敏错误，不含本机绝对路径）正式纳入报告，且不会被任何筛选规则静默丢弃；其余可访问兄弟目录继续巡检。只要存在目录扫描失败，`summary.scan_complete` 与 `summary.complete` 均为 `false`，退出码为 `1`，禁止误报全部通过。
+- `--retry-from <report.json>`：读取上一次保存的批量 JSON 报告（v2，兼容旧版 v1），校验报告完整性、计数一致性、相对路径安全性（拒绝绝对路径与 `..` 越界）、契约指纹（`contract_fingerprint`）与检查策略绑定，仅重检失败文件并重扫失败目录；不可与显式筛选参数混用，且不会将失败子集复检通过误报为全目录通过。严格模式下拒绝缺少指纹绑定的旧版 v1 报告。
+- `--out <file>`：任务未被取消时，经同目录临时文件暂存并原子发布到目标路径；默认禁止覆盖已有文件。被取消（退出码 `2`）时绝不发布部分报告。
 - `--progress`：将逐文件巡检进度写入标准错误流，不影响标准输出 JSON。
 
-### 契约差异与兼容性分析（`diff`，0.3.0 新增）
+### 契约差异与兼容性分析（`diff`，0.3.0 新增，0.6.0 健全性加固）
 
 ```sh
 exportdrift diff <old-contract.json> <new-contract.json> \
@@ -95,26 +98,30 @@ exportdrift diff <old-contract.json> <new-contract.json> \
 
 - `--direction existing`（默认）：校验**已有上游导出文件**在升级到新契约后是否继续兼容。
 - `--direction downstream`：校验**按新契约生成的新导出文件**是否兼容仍使用旧契约的下游消费者。
-- `--fail-on-review`：当存在需要人工确认的变更（如不确定的重命名候选 `rename_candidate` 或 `allow_extra=true` 下的列删除）时也返回退出码 `1`，用于更严格的 CI 门禁。
+- **兼容性健全性保障（0.6.0 加固）**：当旧契约允许额外列（`allow_extra: true`）时，新增别名、引入全新规范名重命名或新增含别名/受顺序约束的可选列均可能与历史额外列产生 `ambiguous_column` 或 `order_changed` 冲突，因此判定为 `ManualReview`（不再误判 `Compatible`）；当 `allow_extra: false` 且数学上可证明不破坏已有输入时继续保持 `Compatible`。
+- `--fail-on-review`：当存在需要人工确认的变更（如 `allow_extra=true` 下新增别名、不确定重命名候选 `rename_candidate` 或允许额外列时的字段删除）时返回退出码 `1`，用于更严格的 CI 门禁。
 - `--out <file>`：以安全暂存方式将完整差异报告写出到新文件（拒绝覆盖已有文件）。
 
-### 流式 CSV 标准化输出（`normalize`，0.4.0 新增）
+### 流式 CSV 标准化输出（`normalize`，0.4.0 新增，0.6.0 默认防零匹配丢数）
 
 ```sh
 exportdrift normalize <contract.json> <input.csv> --out <output.csv> \
   [--extra keep|drop|reject] [--delimiter comma|semicolon|tab] \
-  [--default <column=value>] [--line-ending lf|crlf] [--bom] [--json]
+  [--default <column=value>] [--line-ending lf|crlf] [--bom] \
+  [--strict] [--allow-zero-matches|--no-zero-matches] \
+  [--min-matched <n>] [--min-match-ratio <0..1>] [--json]
 ```
 
+- **默认零匹配数据保护（0.6.0 加固）**：`normalize` 默认启用 `CheckPolicy::normalize_default()`（`allow_zero_matches: false`）。即使契约所有字段均为可选且 `allow_extra: true`，当输入 CSV 零规范列匹配时也会默认拒绝发布（退出码 `1`，不创建输出文件，不触碰源文件与已有目标文件），防止所有原始数据列被静默丢弃。`--default` 填充列不会掩盖零匹配，也不计入 `--min-matched` / `--min-match-ratio`。如确需零匹配转换，可显式传入 `--allow-zero-matches`，输出结果中会附带明确的数据丢失风险告警（JSON `warnings` 数组与文本 `WARNING:` 行）。
 - `--out <output.csv>`：必填目标文件；默认**禁止覆盖已有文件**，先流式写入同目录独占暂存文件并 `fsync`，全部校验无误后再原子发布。任何读取错误、行宽不匹配、契约不兼容或取消都会自动删除暂存文件且不损坏源文件。
 - `--extra keep|drop|reject`：额外列处理策略（默认 `drop` 丢弃额外列；`keep` 追加在规范列之后；`reject` 拒绝任何额外列并返回退出码 `1`）。
 - `--delimiter comma|semicolon|tab`：转换输出分隔符（默认沿用契约分隔符）。
-- `--default <column=value>`：为缺失可选字段指定填充值（可重复；未声明的列名会报错退出码 `2`）。
+- `--default <column=value>`：为缺失可选字段指定填充值（不同列名可重复；同一列名重复或未声明列名均返回退出码 `2`）。
 - `--line-ending lf|crlf` 与 `--bom`：控制输出行尾格式及是否写入 UTF-8 BOM。
 
-### 严格模式与防误放行策略（0.5.0 新增）
+### 严格模式、命令行参数校验与连字符参数（0.5.0 / 0.6.0）
 
-`check`、`batch` 与 `normalize` 共享同一套严格校验策略选项，可在自动化流程中避免因宽松契约、分隔符错配、隐形字符或拼写错误导致的静默误放行：
+`check`、`batch` 与 `normalize` 共享同一套严格校验策略选项，可在自动化流程中避免因宽松契约、分隔符错配、隐形字符、拼写错误或漏写参数值导致的静默误放行：
 
 ```sh
 exportdrift check <contract.json> <csv> --strict --min-matched 2 --min-match-ratio 0.5 --json
@@ -122,18 +129,22 @@ exportdrift check <contract.json> <csv> --strict --min-matched 2 --min-match-rat
 
 - `--strict`：开启严格模式，同时启用：
   - 禁止零匹配放行（`zero_matched_columns` 阻断，修复全可选 + `allow_extra=true` 契约放行无关文件的问题）；
+  - 在 `batch` 中默认开启空任务保护（`--fail-on-empty`）与严格重试报告绑定（拒绝缺少契约指纹的旧版报告）；
   - 检测疑似分隔符配置错误（`suspected_delimiter_mismatch`，例如用逗号契约检查分号分隔文件导致整行被解析为单列）；
   - 拦截未匹配表头中的零宽/控制/双向控制字符（`invisible_char_header`）及首尾异常空白（`edge_whitespace_header`）；
   - 拒绝契约 JSON 中的任何未知字段以及契约内含不可见字符/首尾空白的名称。
 - `--reject-unknown-fields`：单独要求契约 JSON 拒绝任何未知字段（默认宽松模式下仍会主动拦截疑似拼写错误如 `allow_extras`、`delimeter`、`requred` 并提示 `did you mean`，同时兼容 `description` 等元数据字段）。
-- `--no-zero-matches` / `--allow-zero-matches`：显式控制零匹配表头是否阻塞（可在 `--strict` 下按需显式放宽以兼容特定宽松配置）。
-- `--min-matched <n>` 与 `--min-match-ratio <0..1>`：设置最低匹配规范列数量与最低匹配比例（`min_matched_columns`、`min_match_ratio`）。
+- `--no-zero-matches` / `--allow-zero-matches`：显式控制零匹配表头是否阻塞（二者互斥，不可同时传入）。
+- `--min-matched <n>` 与 `--min-match-ratio <0..1>`：设置最低真实匹配规范列数量与最低匹配比例（`min_matched_columns`、`min_match_ratio`）。
+- **统一严格参数校验与连字符处理（0.6.0 加固）**：五个子命令统一拒绝缺失参数值、空值、无效数值、将后续标志（如 `--strict`、`--json`）误吞为前一个选项的值、重复的不可重复选项以及互斥选项组合；参数解析失败时直接返回退出码 `2` 且绝不创建任何输出文件或启动巡检。
+  - 若选项值以 `-` 开头（如文件名筛选模式 `-*.csv` 或默认值 `-N/A`），请使用 `=` 形式传递：`--name=-*.csv`、`--default=note=-N/A`。
+  - 若位置参数文件名以 `-` 开头（如 `-report.csv`），请在位置参数前加入 `--` 终止选项解析：`exportdrift snapshot -- -report.csv` 或 `exportdrift check contract.json -- -report.csv`。
 
 ### 退出码约定
 
-- `0`：单文件 `check` 兼容、`batch` 完整通过，或 `diff` 无破坏性变更（且在启用 `--fail-on-review` 时无人工确认项）。
-- `1`：存在契约漂移（`check`）、`batch` 存在不兼容或失败文件，或 `diff` 检测到破坏性变更（可直接在 CI 中阻断合入）。
-- `2`：参数无效、契约或输入无效、读写失败、`--out` 目标已存在，或批次任务被取消（不会误报通过，也不会发布不完整报告）。
+- `0`：单文件 `check` 兼容、`batch` 完整通过（无失败文件、无目录扫描错误、无空任务拦截）、`normalize` 校验并原子发布成功，或 `diff` 无破坏性变更（且在启用 `--fail-on-review` 时无人工确认项）。
+- `1`：存在契约漂移（`check` / `normalize` 零匹配或 `--extra reject`）、`batch` 存在失败文件/目录扫描不完整/空任务失败，或 `diff` 检测到破坏性变更（或 `--fail-on-review` 检测到需人工确认变更）。
+- `2`：参数无效/重复/冲突、契约或输入无效、无效或失配的重试报告、读写失败、`--out` 目标已存在，或批次/标准化任务被取消（不会误报通过，也不会发布不完整输出）。
 
 退出码为 `2` 时，诊断写入标准错误，输入文件错误会标明文件类型和路径。JSON 报告的位置从 0 开始，终端显示从 1 开始。下游应仅在 `compatible` 为 `true`（或批量结果 `status` 为 `Compatible`）时使用映射。
 
@@ -162,7 +173,7 @@ exportdrift check <contract.json> <csv> --strict --min-matched 2 --min-match-rat
 在调用方的 MoonBit 项目根目录安装：
 
 ```sh
-moon add alexander627gyx-dev/exportdrift@0.5.0
+moon add alexander627gyx-dev/exportdrift@0.6.0
 ```
 
 在调用方的 `moon.pkg` 中导入：
