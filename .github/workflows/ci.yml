@@ -10,7 +10,11 @@ permissions:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -19,7 +23,7 @@ jobs:
       - name: Retain the verified Mooncakes archive
         uses: actions/upload-artifact@v6
         with:
-          name: exportdrift-mooncakes
+          name: exportdrift-mooncakes-${{ matrix.os }}
           path: _build/publish/*.zip
           if-no-files-found: error
           retention-days: 14

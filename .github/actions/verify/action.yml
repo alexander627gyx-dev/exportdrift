@@ -10,9 +10,14 @@ runs:
     - name: Install the official MoonBit toolchain
       shell: bash
       run: |
-        curl --fail --silent --show-error --location https://cli.moonbitlang.com/install/unix.sh --output "$RUNNER_TEMP/install-moonbit.sh"
-        bash "$RUNNER_TEMP/install-moonbit.sh"
-        echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          pwsh -NoProfile -Command 'irm https://cli.moonbitlang.com/install/powershell.ps1 | iex'
+          echo "$USERPROFILE/.moon/bin" >> "$GITHUB_PATH"
+        else
+          curl --fail --silent --show-error --location https://cli.moonbitlang.com/install/unix.sh --output "$RUNNER_TEMP/install-moonbit.sh"
+          bash "$RUNNER_TEMP/install-moonbit.sh"
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+        fi
     - name: Check the compiler version, formatting, and module
       shell: bash
       run: |
@@ -26,11 +31,17 @@ runs:
       run: |
         moon build --target js
         moon test --target wasm-gc --deny-warn
-        moon test --target js --deny-warn --enable-coverage
-        moon coverage report -f full_summary
-    - name: Run the batch import example
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          moon test --target js --deny-warn
+        else
+          moon test --target js --deny-warn --enable-coverage
+          moon coverage report -f full_summary
+        fi
+    - name: Run the batch import example (js & wasm-gc)
       shell: bash
-      run: moon run --target js examples/batch
+      run: |
+        moon run --target js examples/batch
+        moon run --target wasm-gc examples/batch
     - name: Test the built CLI
       shell: bash
       run: node scripts/smoke.mjs _build/js/debug/build/cmd/exportdrift/exportdrift.js

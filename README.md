@@ -289,6 +289,18 @@ fn strict_validate(contract_json : String, csv : String) -> @drift.Report raise 
 }
 ```
 
+## 相关项目与差异
+
+ExportDrift 的定位非常明确：**专注定期 CSV 导入前的表头契约门禁、契约版本演进分析，以及基于已确认契约的流式列标准化与安全发布**。它与常见 CSV 解析库或通用数据校验框架是**组合互补**而非替代关系：
+
+| 项目类型 / 代表工具 | 主要职责 | 与 ExportDrift 的差异与协作方式 |
+| --- | --- | --- |
+| **通用 CSV 解析库**（如 MoonBit 生态中的 NyaCSV 等） | 通用 CSV 读写、行记录解析与序列化 | ExportDrift 不以通用 CSV 解析器为目标；它围绕「表头契约 + 别名映射 + 多列歧义拦截」构建门禁，可在导入前先由 ExportDrift 验证或标准化列结构，再交由通用 CSV 解析库处理业务数据 |
+| **通用数据质量与表格模式框架**（如 Frictionless Data） | 全表单元格数据类型、值域、外键与多格式数据包校验 | ExportDrift 不做全表单元格类型/业务规则校验，从而保持导入前检查极快（单表头 64 KiB 截断扫描、百余万行流式常量内存列重排），适合作为 Frictionless 或数仓入库前的轻量表头门禁与契约演进层 |
+| **端到端数据桥接 / ETL 平台**（如 DataBridge 等数据管道工具） | 跨数据源抽取、复杂行级转换、多目标加载编排 | ExportDrift 是零外部依赖的嵌入式 MoonBit 库（支持 `js` 与 `wasm-gc`）和独立离线 CLI，聚焦解决定期导出 CSV 在进入 ETL 管道前的表头静默漂移、别名冲突与破坏性契约变更，可直接嵌入现有 ETL 流水线或 CI 门禁 |
+
+简言之：**先用 ExportDrift 守住表头契约、演进兼容与规范列输出，再交由下游 CSV 解析器、类型校验框架或 ETL 管道完成入库与业务加工。**
+
 ## 已知限制
 
 - 仅支持契约版本 `1` 与三种显式分隔符（`comma`、`semicolon`、`tab`）。
@@ -296,11 +308,20 @@ fn strict_validate(contract_json : String, csv : String) -> @drift.Report raise 
 - `check` / `batch` / `snapshot` 读取单个表头的字节上限为 64 KiB，契约 JSON 上限为 4 MiB；`normalize` 通过 64 KiB 流式读写支持远大于内存的 CSV 文件，但单条逻辑记录本身仍需能放入内存。
 - CLI 依赖 Node.js 22.4+（使用 `process.getBuiltinModule`）；核心库（表头解析、契约校验、批量引擎、契约差异、流式标准化与严格策略）纯 MoonBit 实现，原生兼容 JavaScript 与 Wasm GC 双后端。
 
+## Roadmap
+
+基于上述真实边界，后续演进方向聚焦在以下非冗余能力：
+
+- **编码适配扩展**：在保持默认严格 UTF-8 语义的前提下，评估以显式选项支持常见历史报表编码（如 GB18030 / UTF-16）转码接入。
+- **契约版本 2 演进**：在需要引入列级附加元信息或扩展配置时平滑支持版本升级，并保持与版本 1 契约的双向 `diff` 兼容分析。
+- **多后端宿主适配**：在 MoonBit 原生文件系统接口成熟后，评估提供不依赖 Node.js 的原生 CLI 构建目标，同时继续保持核心库 `js` 与 `wasm-gc` 双后端零依赖。
+- **批量标准化流水线**：结合 `batch` 失败隔离模型与 `normalize` 原子发布机制，提供目录级批量标准化与失败清单定向续跑。
+
 更多架构说明、性能测试数据与版本记录请参见 [docs/architecture.md](docs/architecture.md)、[docs/benchmarks.md](docs/benchmarks.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 验证和发布
 
-GitHub Actions 检查编译器版本、构建 CLI、运行单测以及 16,000 列宽表头等回归测试。同一个 JavaScript 构建产物会在 Node.js 22 和 24 上运行。CI 还会将 Mooncakes ZIP 解包到临时目录，确认 README 和许可证存在，再使用包内源码重新构建并运行 CLI 示例。通过后可从 CI 的 `exportdrift-mooncakes` 附件下载打包结果。Mooncakes 发布流程在上传前复用这套验证。
+GitHub Actions 在 `ubuntu-latest` 与 `windows-latest` 双平台矩阵上检查编译器版本、代码格式、构建 CLI、运行 `js` 与 `wasm-gc` 双后端测试以及 16,000 列宽表头等回归测试。同一个 JavaScript 构建产物会在 Node.js 22 和 24 上执行冒烟测试。CI 还会在 Ubuntu（`unzip`）与 Windows（`tar.exe`）上分别将 Mooncakes ZIP 解包到临时目录，确认 README 和许可证存在，再使用包内源码重新构建并运行示例与 CLI 冒烟。通过后可从 CI 的 `exportdrift-mooncakes-ubuntu-latest` 与 `exportdrift-mooncakes-windows-latest` 附件下载打包结果。Mooncakes 发布流程在上传前复用这套验证。
 
 本地先运行 `moon info --target js` 生成接口文件，再运行 `moon package`。将生成的 ZIP 路径传给 `node scripts/check-package.mjs` 即可复现解包验证。Windows 使用系统 `tar.exe`，其他系统使用 `unzip`。脚本在解压前拒绝重复、缺失或清单以外的条目，解压后再次核对文件清单，并将源码、测试、示例、文档以及库、CLI 和批量示例的接口文件与本地项目逐字节比较。增删发布文件时请同步更新脚本中的 `expected` 清单。
 
