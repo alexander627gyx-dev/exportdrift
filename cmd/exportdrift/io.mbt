@@ -541,6 +541,120 @@ fn read_retry_paths(path : String) -> Array[String] raise CliError {
 }
 
 ///|
+extern "js" fn node_stream_normalize(
+  input_path : String,
+  output_path : String,
+  is_cancelled : () -> Bool,
+  feed_chunk : (String, Bool, (String) -> String) -> String,
+) -> String =
+  #| (inputPath, outputPath, isCancelled, feedChunk) => {
+  #|   const sanitize = (msg) => String(msg).replace(/[\u0000-\u001f]/g, ch => JSON.stringify(ch).slice(1, -1));
+  #|   let inFd = -1;
+  #|   let outFd = -1;
+  #|   let stagePath = "";
+  #|   try {
+  #|     if (typeof process.getBuiltinModule !== "function") {
+  #|       throw Error("ExportDrift requires Node.js 22.4 or newer");
+  #|     }
+  #|     const fs = process.getBuiltinModule("node:fs");
+  #|     const path = process.getBuiltinModule("node:path");
+  #|     if (fs.existsSync(outputPath)) {
+  #|       return "IO:Output " + JSON.stringify(outputPath) + ": target file already exists (refusing to overwrite)";
+  #|     }
+  #|     const inFlags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
+  #|     inFd = fs.openSync(inputPath, inFlags);
+  #|     const inStat = fs.fstatSync(inFd);
+  #|     if (!inStat.isFile()) {
+  #|       return "IO:CSV " + JSON.stringify(inputPath) + ": expected a regular file";
+  #|     }
+  #|     const resolvedIn = fs.realpathSync(inputPath);
+  #|     const outDir = path.dirname(path.resolve(outputPath));
+  #|     const resolvedOutDir = fs.realpathSync(outDir);
+  #|     const resolvedOut = path.join(resolvedOutDir, path.basename(outputPath));
+  #|     if (resolvedIn === resolvedOut) {
+  #|       return "IO:Output " + JSON.stringify(outputPath) + ": output path must differ from input file";
+  #|     }
+  #|     const base = path.basename(outputPath);
+  #|     const nonce = process.pid + "-" + Date.now() + "-" + Math.floor(Math.random() * 1e9);
+  #|     stagePath = path.join(resolvedOutDir, "." + base + ".exportdrift-stage-" + nonce);
+  #|     outFd = fs.openSync(stagePath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+  #|
+  #|     const writeChunk = (text) => {
+  #|       try {
+  #|         const buf = Buffer.from(text, "utf8");
+  #|         let written = 0;
+  #|         while (written < buf.length) {
+  #|           written += fs.writeSync(outFd, buf, written, buf.length - written);
+  #|         }
+  #|         return "";
+  #|       } catch (err) {
+  #|         return sanitize(err.message);
+  #|       }
+  #|     };
+  #|
+  #|     const readBuf = Buffer.allocUnsafe(65536);
+  #|     const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  #|     while (true) {
+  #|       if (isCancelled()) {
+  #|         return "CANCELLED:normalization cancelled; output was not published";
+  #|       }
+  #|       const received = fs.readSync(inFd, readBuf, 0, readBuf.length, null);
+  #|       if (received === 0) {
+  #|         let tail = "";
+  #|         try {
+  #|           tail = decoder.decode(new Uint8Array(0), { stream: false });
+  #|         } catch {
+  #|           return "IO:CSV " + JSON.stringify(inputPath) + ": invalid UTF-8";
+  #|         }
+  #|         const err = feedChunk(tail, true, writeChunk);
+  #|         if (err) return err;
+  #|         break;
+  #|       }
+  #|       let chunkText = "";
+  #|       try {
+  #|         chunkText = decoder.decode(readBuf.subarray(0, received), { stream: true });
+  #|       } catch {
+  #|         return "IO:CSV " + JSON.stringify(inputPath) + ": invalid UTF-8";
+  #|       }
+  #|       const err = feedChunk(chunkText, false, writeChunk);
+  #|       if (err) return err;
+  #|     }
+  #|
+  #|     if (isCancelled()) {
+  #|       return "CANCELLED:normalization cancelled; output was not published";
+  #|     }
+  #|     fs.fsyncSync(outFd);
+  #|     fs.closeSync(outFd);
+  #|     outFd = -1;
+  #|
+  #|     try {
+  #|       fs.linkSync(stagePath, outputPath);
+  #|       fs.unlinkSync(stagePath);
+  #|       stagePath = "";
+  #|     } catch (linkErr) {
+  #|       if (linkErr && linkErr.code === "EEXIST") {
+  #|         return "IO:Output " + JSON.stringify(outputPath) + ": target file already exists (refusing to overwrite)";
+  #|       }
+  #|       if (fs.existsSync(outputPath)) {
+  #|         return "IO:Output " + JSON.stringify(outputPath) + ": target file already exists (refusing to overwrite)";
+  #|       }
+  #|       fs.renameSync(stagePath, outputPath);
+  #|       stagePath = "";
+  #|     }
+  #|     return "";
+  #|   } catch (error) {
+  #|     return "IO:" + sanitize(error.message);
+  #|   } finally {
+  #|     const fs = typeof process.getBuiltinModule === "function" ? process.getBuiltinModule("node:fs") : null;
+  #|     if (fs) {
+  #|       if (inFd >= 0) { try { fs.closeSync(inFd); } catch {} }
+  #|       if (outFd >= 0) { try { fs.closeSync(outFd); } catch {} }
+  #|       if (stagePath) { try { fs.unlinkSync(stagePath); } catch {} }
+  #|     }
+  #|   }
+  #| }
+
+///|
 fn write_report_safely(path : String, text : String) -> Unit raise CliError {
   let err = node_write_new_file(path, text + "\n")
   if !err.is_empty() {

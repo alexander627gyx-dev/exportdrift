@@ -56,6 +56,7 @@ moon run --target js cmd/exportdrift -- check examples/payments-contract.json ex
 moon run --target js cmd/exportdrift -- check examples/payments-contract.json examples/payments-broken.csv
 moon run --target js cmd/exportdrift -- batch examples/payments-contract.json examples --exclude-name "*broken*" --json
 moon run --target js cmd/exportdrift -- diff examples/payments-contract.json examples/payments-contract.json --json
+moon run --target js cmd/exportdrift -- normalize examples/payments-contract.json examples/payments-renamed.csv --out normalized.csv --delimiter semicolon --default note=N/A --json
 ```
 
 | 命令 | 预期结果 |
@@ -65,6 +66,7 @@ moon run --target js cmd/exportdrift -- diff examples/payments-contract.json exa
 | `check … payments-broken.csv` | 两列都指向 `transaction_id`，且缺少 `amount`，退出码为 1 |
 | `batch … examples --exclude-name "*broken*" --json` | 递归扫描目录中符合筛选规则的 CSV，汇总各类状态并隔离单文件失败，全部兼容时退出码为 0 |
 | `diff <old.json> <new.json> [--json]` | 结构化分析两份契约的字段、别名、必填性与策略变更并分级判定兼容性，存在破坏性变更时退出码为 1 |
+| `normalize <contract.json> <csv> --out <out.csv>` | 流式将表头重写为规范名、按契约顺序重排数据列、填充缺失可选列默认值并转换分隔符，安全暂存后原子发布 |
 
 可将 `snapshot` 的标准输出保存为 UTF-8 JSON，再添加允许的 `aliases`，按需设置额外列和顺序规则。`snapshot` 接受 `comma`、`semicolon` 或 `tab` 作为可选分隔符。
 
@@ -95,6 +97,20 @@ exportdrift diff <old-contract.json> <new-contract.json> \
 - `--direction downstream`：校验**按新契约生成的新导出文件**是否兼容仍使用旧契约的下游消费者。
 - `--fail-on-review`：当存在需要人工确认的变更（如不确定的重命名候选 `rename_candidate` 或 `allow_extra=true` 下的列删除）时也返回退出码 `1`，用于更严格的 CI 门禁。
 - `--out <file>`：以安全暂存方式将完整差异报告写出到新文件（拒绝覆盖已有文件）。
+
+### 流式 CSV 标准化输出（`normalize`，0.4.0 新增）
+
+```sh
+exportdrift normalize <contract.json> <input.csv> --out <output.csv> \
+  [--extra keep|drop|reject] [--delimiter comma|semicolon|tab] \
+  [--default <column=value>] [--line-ending lf|crlf] [--bom] [--json]
+```
+
+- `--out <output.csv>`：必填目标文件；默认**禁止覆盖已有文件**，先流式写入同目录独占暂存文件并 `fsync`，全部校验无误后再原子发布。任何读取错误、行宽不匹配、契约不兼容或取消都会自动删除暂存文件且不损坏源文件。
+- `--extra keep|drop|reject`：额外列处理策略（默认 `drop` 丢弃额外列；`keep` 追加在规范列之后；`reject` 拒绝任何额外列并返回退出码 `1`）。
+- `--delimiter comma|semicolon|tab`：转换输出分隔符（默认沿用契约分隔符）。
+- `--default <column=value>`：为缺失可选字段指定填充值（可重复；未声明的列名会报错退出码 `2`）。
+- `--line-ending lf|crlf` 与 `--bom`：控制输出行尾格式及是否写入 UTF-8 BOM。
 
 ### 退出码约定
 
@@ -129,7 +145,7 @@ exportdrift diff <old-contract.json> <new-contract.json> \
 在调用方的 MoonBit 项目根目录安装：
 
 ```sh
-moon add alexander627gyx-dev/exportdrift@0.3.0
+moon add alexander627gyx-dev/exportdrift@0.4.0
 ```
 
 在调用方的 `moon.pkg` 中导入：
@@ -219,6 +235,24 @@ fn inspect_exports(
 ```moonbit
 fn check_contract_upgrade(old_json : String, new_json : String) -> @drift.ContractDiff raise {
   @drift.diff_contract_json(old_json, new_json, direction=ExistingExports)
+}
+```
+
+### 流式 CSV 列重排与标准化（0.4.0 新增）
+
+使用 `CsvNormalizer` 以增量分块方式转换任意大小的 CSV，或使用 `PreparedContract::normalize_csv` 一步完成内存转换：
+
+```moonbit
+fn rewrite_to_semicolon(contract_json : String, csv : String) -> String raise {
+  let prepared = @drift.PreparedContract::parse(contract_json)
+  let opts : @drift.NormalizeOptions = {
+    ..@drift.NormalizeOptions::default(),
+    extra_columns: Drop,
+    output_delimiter: Some(Semicolon),
+    defaults: Map([("note", "N/A")]),
+  }
+  let (normalized, _stats) = prepared.normalize_csv(csv, options=opts)
+  normalized
 }
 ```
 

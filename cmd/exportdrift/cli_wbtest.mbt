@@ -838,3 +838,97 @@ test "diff CLI classifies compatible, manual-review, and breaking changes with C
   ignore(command(["diff", payments, compat_path, "--direction", "sideways"], 2))
   remove_dir_recursive(dir)
 }
+
+///|
+extern "js" fn count_stage_files(dir : String) -> Int32 =
+  #| (dir) => process.getBuiltinModule("node:fs").readdirSync(dir).filter(n => n.includes(".exportdrift-stage-")).length
+
+///|
+test "normalize CLI rewrites real CSV, enforces no-overwrite, isolates errors, and leaves no stage files" {
+  let dir = create_batch_dir("exportdrift-norm-e2e-")
+  errdefer remove_dir_recursive(dir)
+  let raw_csv = "\u{feff}\"Amount, CNY\",交易编号,入账日期,extra_col\r\n" +
+    "\"1,000.00\",TX-1,2026-12-01,\"memo\nwith \"\"quotes\"\"\"\r\n" +
+    "250.50,TX-2,2026-12-02,\r\n"
+  let in_path = write_nested_bytes(dir, "in.csv", @utf8.encode(raw_csv))
+  let out_path = node_join_path(dir, "normalized.csv")
+
+  let res = command(
+    [
+      "normalize", payments, in_path, "--out", out_path, "--extra", "keep", "--delimiter",
+      "semicolon", "--default", "note=MISSING", "--json",
+    ],
+    0,
+  )
+  let stats : @drift.NormalizeStats = @json.from_json(
+    @json.parse(res.stdout, reject_duplicate_keys=true),
+  )
+  assert_eq(stats.data_rows, 2)
+  assert_eq(stats.output_columns, 5)
+  assert_eq(stats.output_delimiter, "semicolon")
+  assert_eq(count_stage_files(dir), 0)
+
+  // Re-parse the written file to confirm round-trip data integrity.
+  let written = read_utf8_file(out_path)
+  let reparsed : Array[Array[String]] = []
+  @drift.CsvStreamParser::new(Semicolon).feed(written, eof=true, (_, _, f) => {
+    reparsed.push(f)
+  })
+  assert_eq(reparsed.length(), 3)
+  assert_eq(reparsed[0], [
+    "transaction_id", "amount", "settled_at", "note", "extra_col",
+  ])
+  assert_eq(reparsed[1], [
+    "TX-1", "1,000.00", "2026-12-01", "MISSING", "memo\nwith \"quotes\"",
+  ])
+  assert_eq(reparsed[2], ["TX-2", "250.50", "2026-12-02", "MISSING", ""])
+
+  // Refuse to overwrite existing output file without touching it.
+  let overwrite = command(
+    ["normalize", payments, in_path, "--out", out_path],
+    2,
+  )
+  assert_true(overwrite.stderr.contains("already exists"))
+  assert_eq(read_utf8_file(out_path), written)
+  assert_eq(count_stage_files(dir), 0)
+
+  // Reject extra columns policy exits 1 and creates no output/stage files.
+  let reject_out = node_join_path(dir, "rejected.csv")
+  let rejected = command(
+    ["normalize", payments, in_path, "--out", reject_out, "--extra", "reject"],
+    1,
+  )
+  assert_false(path_exists(reject_out))
+  assert_eq(count_stage_files(dir), 0)
+  assert_true(rejected.stdout.contains("extra columns rejected"))
+
+  // Row width mismatch fails with exit 2 and leaves no partial output or stage file.
+  let bad_width_in = write_nested_bytes(
+    dir,
+    "bad-width.csv",
+    @utf8.encode("transaction_id,amount,settled_at\nP1,10,2026-12-01\nP2,20\n"),
+  )
+  let bad_width_out = node_join_path(dir, "bad-width-out.csv")
+  let bad_res = command(
+    ["normalize", payments, bad_width_in, "--out", bad_width_out],
+    2,
+  )
+  assert_true(bad_res.stderr.contains("row width mismatch at record 3"))
+  assert_false(path_exists(bad_width_out))
+  assert_eq(count_stage_files(dir), 0)
+
+  // Cancellation aborts safely without publishing output or leaving stage artifacts.
+  let cancel_out = node_join_path(dir, "cancelled.csv")
+  let cancel_opts = parse_normalize_args(
+    [payments, in_path, "--out", cancel_out][:],
+  )
+  let token = @drift.CancellationToken::new()
+  token.cancel()
+  assert_eq(run_normalize_with_cancel(cancel_opts, token), 2)
+  assert_false(path_exists(cancel_out))
+  assert_eq(count_stage_files(dir), 0)
+
+  // Source file remains intact byte-for-byte.
+  assert_eq(read_utf8_file(in_path), raw_csv)
+  remove_dir_recursive(dir)
+}

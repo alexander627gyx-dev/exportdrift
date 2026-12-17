@@ -10,12 +10,19 @@ exportdrift (core library, js + wasm-gc)
 ├── contract.mbt  # JSON 契约版本校验、别名索引编译（PreparedContract）与快照生成
 ├── check.mbt     # 表头兼容性检查、列映射与阻塞/提示诊断生成
 ├── batch.mbt     # 无回溯 Glob 文件筛选、单文件失败隔离批量引擎、取消令牌与报告格式化
-└── diff.mbt      # 双方向契约结构化差异分析、可确认重命名判定与不确定重命名候选提示
+├── diff.mbt      # 双方向契约结构化差异分析、可确认重命名判定与不确定重命名候选提示
+└── normalize.mbt # 流式 RFC 4180 CSV 解析器 CsvStreamParser 与增量列重排/标准化引擎 CsvNormalizer
 
 cmd/exportdrift (CLI executable, js / Node.js 22.4+)
-├── io.mbt        # 受限流式表头读取、递归目录扫描、安全暂存原子写文件、取消信号钩子
-└── main.mbt      # snapshot / check / batch / diff 参数解析、退出码约定与终端转义输出
+├── io.mbt        # 受限流式表头读取、递归目录扫描、流式分块读写暂存发布、取消信号钩子
+└── main.mbt      # snapshot / check / batch / diff / normalize 参数解析与退出码约定
 ```
+
+## 流式 CSV 标准化与安全发布（0.4.0）
+
+1. **跨分块增量状态机**：`CsvStreamParser` 仅保存当前字段与解析状态（含 `pending_cr` 与 `quoted_cr`），可在任意文本块切分边界精确处理 UTF-8 BOM、被拆分的 `\r|\n`、跨行引号字段、转义双引号与空字段，并在每条逻辑记录结束时立即回调。
+2. **行宽严格校验**：每条数据记录均校验字段数是否与表头一致，不匹配时报告精确逻辑记录号与物理起始行号（`RowWidthMismatch`）。
+3. **安全暂存与原子发布**：CLI 以 64 KiB 分块读取并流式 UTF-8 解码，增量转换后分块写入同目录独占暂存文件（`O_CREAT | O_EXCL`）；仅当全部完成、刷盘 `fsync` 成功且未取消时原子发布，默认禁止覆盖已有文件，任何失败或取消自动清理暂存文件且绝不损坏源文件。
 
 ## 契约版本管理与兼容性分析（0.3.0）
 

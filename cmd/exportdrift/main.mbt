@@ -401,6 +401,208 @@ fn diff_files(opts : DiffCliOptions) -> Int32 raise {
 }
 
 ///|
+priv struct NormalizeCliOptions {
+  contract_path : String
+  input_path : String
+  out_path : String
+  extra_columns : @drift.ExtraColumnsPolicy
+  output_delimiter : @drift.Delimiter?
+  defaults : Map[String, String]
+  line_ending : @drift.LineEnding
+  write_bom : Bool
+  as_json : Bool
+}
+
+///|
+fn parse_normalize_args(
+  rest : ArrayView[String],
+) -> NormalizeCliOptions raise CliError {
+  let positional : Array[String] = []
+  let mut out_path = ""
+  let mut extra_columns : @drift.ExtraColumnsPolicy = Drop
+  let mut output_delimiter : @drift.Delimiter? = None
+  let defaults : Map[String, String] = Map([])
+  let mut line_ending : @drift.LineEnding = Lf
+  let mut write_bom = false
+  let mut as_json = false
+  let mut i = 0
+  while i < rest.length() {
+    let arg = rest[i]
+    match arg {
+      "--json" => {
+        as_json = true
+        i += 1
+      }
+      "--bom" => {
+        write_bom = true
+        i += 1
+      }
+      "--out" => {
+        guard i + 1 < rest.length() else {
+          raise CliError("missing value for --out")
+        }
+        out_path = rest[i + 1]
+        i += 2
+      }
+      "--extra" => {
+        guard i + 1 < rest.length() else {
+          raise CliError("missing value for --extra")
+        }
+        extra_columns = match rest[i + 1] {
+          "keep" => Keep
+          "drop" => Drop
+          "reject" => Reject
+          other =>
+            raise CliError(
+              "unsupported --extra value \{Json(other).stringify()}: expected keep, drop, or reject",
+            )
+        }
+        i += 2
+      }
+      "--delimiter" => {
+        guard i + 1 < rest.length() else {
+          raise CliError("missing value for --delimiter")
+        }
+        output_delimiter = Some(delimiter_named(rest[i + 1]))
+        i += 2
+      }
+      "--line-ending" => {
+        guard i + 1 < rest.length() else {
+          raise CliError("missing value for --line-ending")
+        }
+        line_ending = match rest[i + 1] {
+          "lf" => Lf
+          "crlf" => Crlf
+          other =>
+            raise CliError(
+              "unsupported --line-ending value \{Json(other).stringify()}: expected lf or crlf",
+            )
+        }
+        i += 2
+      }
+      "--default" => {
+        guard i + 1 < rest.length() else {
+          raise CliError("missing value for --default")
+        }
+        let spec = rest[i + 1]
+        match spec.split_once("=") {
+          Some((col, val)) => defaults[col.to_owned()] = val.to_owned()
+          None =>
+            raise CliError(
+              "invalid --default value \{Json(spec).stringify()}: expected column=value",
+            )
+        }
+        i += 2
+      }
+      _ if arg.has_prefix("-") =>
+        raise CliError("unknown option: \{Json(arg).stringify()}")
+      _ => {
+        positional.push(arg)
+        i += 1
+      }
+    }
+  }
+  guard positional.length() == 2 && !out_path.is_empty() else {
+    raise CliError("Invalid arguments.\n\{usage()}")
+  }
+  {
+    contract_path: positional[0],
+    input_path: positional[1],
+    out_path,
+    extra_columns,
+    output_delimiter,
+    defaults,
+    line_ending,
+    write_bom,
+    as_json,
+  }
+}
+
+///|
+fn run_normalize_with_cancel(
+  opts : NormalizeCliOptions,
+  cancel : @drift.CancellationToken,
+) -> Int32 raise {
+  let prepared = read_contract(opts.contract_path)
+  let norm_opts : @drift.NormalizeOptions = {
+    extra_columns: opts.extra_columns,
+    output_delimiter: opts.output_delimiter,
+    defaults: opts.defaults,
+    line_ending: opts.line_ending,
+    write_bom: opts.write_bom,
+  }
+  let normalizer = @drift.CsvNormalizer::new(prepared, options=norm_opts) catch {
+    error => raise CliError(error.description())
+  }
+  let uninstall = node_install_cancel_hook(() => cancel.cancel())
+  let mut write_error : String = ""
+  let stream_err = node_stream_normalize(
+    opts.input_path,
+    opts.out_path,
+    () => cancel.is_cancelled(),
+    (chunk, eof, write_chunk) => {
+      try {
+        normalizer.feed(
+          chunk,
+          eof~,
+          out => {
+            if write_error.is_empty() {
+              let err = write_chunk(out)
+              if !err.is_empty() {
+                write_error = err
+              }
+            }
+          },
+          cancel~,
+        )
+        if !write_error.is_empty() {
+          "IO:Output \{Json(opts.out_path).stringify()}: \{write_error}"
+        } else {
+          ""
+        }
+      } catch {
+        @drift.IncompatibleHeader(_) as err =>
+          "DRIFT:CSV \{Json(opts.input_path).stringify()}: \{err.description()}"
+        @drift.RejectedExtraColumns(_) as err =>
+          "DRIFT:CSV \{Json(opts.input_path).stringify()}: \{err.description()}"
+        @drift.Cancelled(_) as err => "CANCELLED:\{err.description()}"
+        err =>
+          "PARSE:CSV \{Json(opts.input_path).stringify()}: \{err.description()}"
+      }
+    },
+  )
+  uninstall()
+  if !stream_err.is_empty() {
+    if stream_err.has_prefix("DRIFT:") {
+      stdout(terminal_text(stream_err[6:].to_owned()))
+      return 1
+    }
+    let detail = if stream_err.has_prefix("IO:") {
+      stream_err[3:].to_owned()
+    } else if stream_err.has_prefix("PARSE:") {
+      stream_err[6:].to_owned()
+    } else if stream_err.has_prefix("CANCELLED:") {
+      stream_err[10:].to_owned()
+    } else {
+      stream_err
+    }
+    stderr(detail)
+    return 2
+  }
+  let stats = normalizer.stats()
+  if opts.as_json {
+    stdout(stats.to_json().stringify(indent=2))
+  } else {
+    stdout(
+      terminal_text(
+        "Normalized \{stats.data_rows} data row(s) (\{stats.input_columns} -> \{stats.output_columns} columns, delimiter=\{stats.output_delimiter}) to \{opts.out_path}",
+      ),
+    )
+  }
+  0
+}
+
+///|
 fn usage() -> String {
   (
     #|Usage:
@@ -408,6 +610,7 @@ fn usage() -> String {
     #|  exportdrift check <contract.json> <csv> [--json]
     #|  exportdrift batch <contract.json> <dir> [--ext <ext>] [--name <glob>] [--exclude-name <glob>] [--path <glob>] [--exclude-path <glob>] [--retry-from <report.json>] [--out <file>] [--progress] [--json]
     #|  exportdrift diff <old-contract.json> <new-contract.json> [--direction existing|downstream] [--fail-on-review] [--out <file>] [--json]
+    #|  exportdrift normalize <contract.json> <csv> --out <output.csv> [--extra keep|drop|reject] [--delimiter comma|semicolon|tab] [--default <col=val>] [--line-ending lf|crlf] [--bom] [--json]
     #|Exit codes: 0 compatible; 1 drift, failed files, or breaking contract change; 2 invalid input, usage, I/O error, or cancelled.
   )
 }
@@ -425,6 +628,10 @@ fn run(args : Array[String]) -> Int32 raise {
       run_batch_with_cancel(opts, @drift.CancellationToken::new())
     }
     ["diff", .. rest] => diff_files(parse_diff_args(rest))
+    ["normalize", .. rest] => {
+      let opts = parse_normalize_args(rest)
+      run_normalize_with_cancel(opts, @drift.CancellationToken::new())
+    }
     ["--help"] | ["-h"] => {
       stdout(usage())
       0

@@ -1,0 +1,644 @@
+///|
+/// Strategy for handling input CSV columns not declared in the contract.
+#derive(Eq, Debug, ToJson, FromJson)
+pub(all) enum ExtraColumnsPolicy {
+  Keep
+  Drop
+  Reject
+}
+
+///|
+pub extend ExtraColumnsPolicy with Eq::{equal, not_equal}
+
+///|
+pub extend ExtraColumnsPolicy with @debug.Debug::{to_repr}
+
+///|
+pub extend ExtraColumnsPolicy with ToJson::{to_json}
+
+///|
+pub extend ExtraColumnsPolicy with @json.FromJson::{from_json}
+
+///|
+/// Output record terminator style for normalized CSV files.
+#derive(Eq, Debug, ToJson, FromJson)
+pub(all) enum LineEnding {
+  Lf
+  Crlf
+}
+
+///|
+pub extend LineEnding with Eq::{equal, not_equal}
+
+///|
+pub extend LineEnding with @debug.Debug::{to_repr}
+
+///|
+pub extend LineEnding with ToJson::{to_json}
+
+///|
+pub extend LineEnding with @json.FromJson::{from_json}
+
+///|
+fn LineEnding::as_str(self : LineEnding) -> String {
+  match self {
+    Lf => "\n"
+    Crlf => "\r\n"
+  }
+}
+
+///|
+/// Options controlling CSV normalization and canonical column rewriting.
+#derive(Eq, Debug)
+pub(all) struct NormalizeOptions {
+  extra_columns : ExtraColumnsPolicy
+  output_delimiter : Delimiter?
+  defaults : Map[String, String]
+  line_ending : LineEnding
+  write_bom : Bool
+}
+
+///|
+pub extend NormalizeOptions with Eq::{equal, not_equal}
+
+///|
+pub extend NormalizeOptions with @debug.Debug::{to_repr}
+
+///|
+pub fn NormalizeOptions::default() -> NormalizeOptions {
+  {
+    extra_columns: Drop,
+    output_delimiter: None,
+    defaults: Map([]),
+    line_ending: Lf,
+    write_bom: false,
+  }
+}
+
+///|
+/// Summary statistics returned after streaming normalization finishes.
+#derive(Eq, Debug, ToJson, FromJson)
+pub(all) struct NormalizeStats {
+  input_columns : Int32
+  output_columns : Int32
+  data_rows : Int32
+  mapped_columns : Int32
+  defaulted_columns : Int32
+  kept_extra_columns : Int32
+  dropped_extra_columns : Int32
+  output_delimiter : String
+  output_headers : Array[String]
+}
+
+///|
+pub extend NormalizeStats with Eq::{equal, not_equal}
+
+///|
+pub extend NormalizeStats with @debug.Debug::{to_repr}
+
+///|
+pub extend NormalizeStats with ToJson::{to_json}
+
+///|
+pub extend NormalizeStats with @json.FromJson::{from_json}
+
+///|
+/// Structured errors raised during CSV parsing or normalization.
+pub suberror NormalizeError {
+  EmptyInput
+  SyntaxError(Int32, Int32, Int32, String)
+  RowWidthMismatch(Int32, Int32, Int32, Int32)
+  IncompatibleHeader(Report)
+  RejectedExtraColumns(Array[String])
+  UnknownDefaultColumn(String)
+  Cancelled(Int32)
+}
+
+///|
+pub fn NormalizeError::description(self : NormalizeError) -> String {
+  match self {
+    EmptyInput => "CSV input is empty"
+    SyntaxError(record, line, column, detail) =>
+      "CSV syntax error at record \{record} (line \{line}, column \{column}): \{detail}"
+    RowWidthMismatch(record, line, expected, actual) =>
+      "row width mismatch at record \{record} (line \{line}): expected \{expected} field(s) to match header, got \{actual}"
+    IncompatibleHeader(report) => {
+      let codes = report.issues
+        .filter(fn(i) { i.blocking })
+        .map(fn(i) { i.code })
+      "incompatible CSV header: " + codes.join(", ")
+    }
+    RejectedExtraColumns(names) =>
+      "extra columns rejected by policy: " +
+      names.map(fn(n) { Json(n).stringify() }).join(", ")
+    UnknownDefaultColumn(name) =>
+      "default value specified for undeclared column \{Json(name).stringify()}"
+    Cancelled(rows) =>
+      "normalization cancelled after \{rows} data row(s); output was not published"
+  }
+}
+
+///|
+fn delimiter_name(delimiter : Delimiter) -> String {
+  match delimiter {
+    Comma => "comma"
+    Semicolon => "semicolon"
+    Tab => "tab"
+  }
+}
+
+///|
+/// Format one CSV field according to RFC 4180 using the target delimiter.
+pub fn format_csv_field(value : String, delimiter : Delimiter) -> String {
+  let sep = delimiter.character()
+  let mut needs_quote = false
+  for ch in value {
+    if ch == sep || ch == '"' || ch == '\r' || ch == '\n' {
+      needs_quote = true
+      break
+    }
+  }
+  if !needs_quote {
+    return value
+  }
+  let buf = StringBuilder()
+  buf.write_char('"')
+  for ch in value {
+    if ch == '"' {
+      buf.write_string("\"\"")
+    } else {
+      buf.write_char(ch)
+    }
+  }
+  buf.write_char('"')
+  buf.to_string()
+}
+
+///|
+/// Format an entire CSV logical record without trailing newline.
+pub fn format_csv_record(
+  fields : Array[String],
+  delimiter : Delimiter,
+) -> String {
+  let sep = delimiter.character()
+  let buf = StringBuilder()
+  for i = 0; i < fields.length(); i = i + 1 {
+    if i > 0 {
+      buf.write_char(sep)
+    }
+    buf.write_string(format_csv_field(fields[i], delimiter))
+  }
+  buf.to_string()
+}
+
+///|
+/// Incremental RFC 4180 CSV record parser that retains only current-record state
+/// across arbitrary text chunks (handling BOM, CRLF split across chunks, multiline
+/// quoted fields, escaped quotes, empty fields, and exact line/column locations).
+struct CsvStreamParser {
+  separator : Char
+  mut state : FieldState
+  mut pending_cr : Bool
+  mut quoted_cr : Bool
+  mut saw_first_char : Bool
+  mut field_buf : StringBuilder
+  mut fields : Array[String]
+  mut has_record_data : Bool
+  mut record_number : Int32
+  mut record_start_line : Int32
+  mut line : Int32
+  mut col : Int32
+}
+
+///|
+pub fn CsvStreamParser::new(delimiter : Delimiter) -> CsvStreamParser {
+  {
+    separator: delimiter.character(),
+    state: Start,
+    pending_cr: false,
+    quoted_cr: false,
+    saw_first_char: false,
+    field_buf: StringBuilder(),
+    fields: [],
+    has_record_data: false,
+    record_number: 1,
+    record_start_line: 1,
+    line: 1,
+    col: 0,
+  }
+}
+
+///|
+/// Feed a decoded text chunk into the incremental CSV parser.
+/// Invokes `on_record(record_number, start_line, fields)` immediately as each
+/// complete logical record ends. Set `eof=true` on the final chunk.
+pub fn CsvStreamParser::feed(
+  self : CsvStreamParser,
+  chunk : String,
+  eof~ : Bool = false,
+  on_record : (Int32, Int32, Array[String]) -> Unit raise NormalizeError,
+) -> Unit raise NormalizeError {
+  for ch in chunk {
+    // Handle a trailing '\r' carried over from the previous character or chunk.
+    if self.pending_cr {
+      self.pending_cr = false
+      if ch == '\n' {
+        // Complete CRLF sequence; line counter was already incremented on '\r'.
+        continue
+      }
+    }
+    if !self.saw_first_char {
+      self.saw_first_char = true
+      if ch == '\u{feff}' {
+        continue
+      }
+    }
+    if ch == '\u{0000}' {
+      raise SyntaxError(
+        self.record_number,
+        self.line,
+        self.col + 1,
+        "NUL byte in CSV record",
+      )
+    }
+
+    if self.state is Quoted {
+      if ch == '"' {
+        self.quoted_cr = false
+        self.col += 1
+        self.state = AfterQuote
+      } else if ch == '\r' {
+        self.field_buf.write_char(ch)
+        self.line += 1
+        self.col = 0
+        self.quoted_cr = true
+      } else if ch == '\n' {
+        self.field_buf.write_char(ch)
+        if !self.quoted_cr {
+          self.line += 1
+        }
+        self.quoted_cr = false
+        self.col = 0
+      } else {
+        self.field_buf.write_char(ch)
+        self.quoted_cr = false
+        self.col += 1
+      }
+      continue
+    }
+
+    if ch == '\r' || ch == '\n' {
+      if !self.has_record_data && self.fields.is_empty() {
+        // An empty first line before any header is a syntax/empty-header error;
+        // trailing blank lines after valid records are rejected on non-1-column schemas
+        // by width mismatch unless strictly empty trailing newline at EOF.
+        if self.record_number == 1 {
+          raise SyntaxError(1, self.line, 1, "the CSV header is empty")
+        }
+        // Emit empty single-field record so width checks catch stray blank lines
+        // deterministically when header has >1 columns.
+        let rec_no = self.record_number
+        let start_line = self.record_start_line
+        self.record_number += 1
+        self.line += 1
+        self.col = 0
+        self.record_start_line = self.line
+        if ch == '\r' {
+          self.pending_cr = true
+        }
+        on_record(rec_no, start_line, [""])
+        continue
+      }
+      self.fields.push(self.field_buf.to_string())
+      self.field_buf = StringBuilder()
+      let finished = self.fields
+      self.fields = []
+      let rec_no = self.record_number
+      let start_line = self.record_start_line
+      self.has_record_data = false
+      self.state = Start
+      self.record_number += 1
+      self.line += 1
+      self.col = 0
+      self.record_start_line = self.line
+      if ch == '\r' {
+        self.pending_cr = true
+      }
+      on_record(rec_no, start_line, finished)
+      continue
+    }
+
+    self.col += 1
+    if !self.has_record_data {
+      self.has_record_data = true
+      self.record_start_line = self.line
+    }
+
+    if ch == self.separator {
+      self.fields.push(self.field_buf.to_string())
+      self.field_buf = StringBuilder()
+      self.state = Start
+      continue
+    }
+
+    self.state = match self.state {
+      Start if ch == '"' => Quoted
+      Start | Unquoted => {
+        if ch == '"' {
+          raise SyntaxError(
+            self.record_number,
+            self.line,
+            self.col,
+            "unexpected quote inside unquoted field",
+          )
+        }
+        self.field_buf.write_char(ch)
+        Unquoted
+      }
+      AfterQuote if ch == '"' => {
+        self.field_buf.write_char('"')
+        Quoted
+      }
+      AfterQuote =>
+        raise SyntaxError(
+          self.record_number,
+          self.line,
+          self.col,
+          "unexpected text after closing quote",
+        )
+      Quoted => Quoted
+    }
+  }
+
+  if eof {
+    if self.state is Quoted {
+      raise SyntaxError(
+        self.record_number,
+        self.line,
+        self.col + 1,
+        "unclosed quoted field at EOF",
+      )
+    }
+    if self.has_record_data || !self.fields.is_empty() {
+      self.fields.push(self.field_buf.to_string())
+      self.field_buf = StringBuilder()
+      let finished = self.fields
+      self.fields = []
+      let rec_no = self.record_number
+      let start_line = self.record_start_line
+      self.has_record_data = false
+      self.state = Start
+      self.record_number += 1
+      on_record(rec_no, start_line, finished)
+    } else if self.record_number == 1 {
+      raise EmptyInput
+    }
+  }
+}
+
+///|
+priv enum ColumnPlanSource {
+  FromInput(Int32)
+  DefaultValue(String)
+}
+
+///|
+/// Streaming CSV normalizer that rewrites headers to canonical names, reorders
+/// columns per contract declaration, fills optional defaults, handles extra columns,
+/// converts delimiters, checks per-row field counts, and flushes chunked output.
+struct CsvNormalizer {
+  prepared : PreparedContract
+  options : NormalizeOptions
+  out_delimiter : Delimiter
+  parser : CsvStreamParser
+  mut initialized : Bool
+  mut input_columns : Int32
+  mut plan : Array[ColumnPlanSource]
+  mut output_headers : Array[String]
+  mut mapped_columns : Int32
+  mut defaulted_columns : Int32
+  mut kept_extra_columns : Int32
+  mut dropped_extra_columns : Int32
+  mut data_rows : Int32
+  mut buffered_chars : Int32
+  mut out_buf : StringBuilder
+}
+
+///|
+pub fn CsvNormalizer::new(
+  prepared : PreparedContract,
+  options~ : NormalizeOptions = NormalizeOptions::default(),
+) -> CsvNormalizer raise NormalizeError {
+  // Validate that every configured default refers to a declared contract column.
+  let declared : Map[String, Bool] = Map([])
+  for col in prepared.contract.columns {
+    declared[col.name] = true
+  }
+  for key, _ in options.defaults {
+    if !declared.contains(key) {
+      raise UnknownDefaultColumn(key)
+    }
+  }
+  let out_delimiter = match options.output_delimiter {
+    Some(d) => d
+    None => prepared.separator()
+  }
+  {
+    prepared,
+    options,
+    out_delimiter,
+    parser: CsvStreamParser::new(prepared.separator()),
+    initialized: false,
+    input_columns: 0,
+    plan: [],
+    output_headers: [],
+    mapped_columns: 0,
+    defaulted_columns: 0,
+    kept_extra_columns: 0,
+    dropped_extra_columns: 0,
+    data_rows: 0,
+    buffered_chars: 0,
+    out_buf: StringBuilder(),
+  }
+}
+
+///|
+fn CsvNormalizer::flush_if_needed(
+  self : CsvNormalizer,
+  force : Bool,
+  on_output : (String) -> Unit,
+) -> Unit {
+  if self.buffered_chars == 0 {
+    return
+  }
+  if force || self.buffered_chars >= 65536 {
+    let chunk = self.out_buf.to_string()
+    self.out_buf = StringBuilder()
+    self.buffered_chars = 0
+    on_output(chunk)
+  }
+}
+
+///|
+/// Feed an input text chunk and emit normalized CSV output chunks via `on_output`.
+/// Cooperative cancellation stops cleanly without completing output.
+pub fn CsvNormalizer::feed(
+  self : CsvNormalizer,
+  chunk : String,
+  eof~ : Bool = false,
+  on_output : (String) -> Unit,
+  cancel~ : CancellationToken = CancellationToken::new(),
+) -> Unit raise NormalizeError {
+  if cancel.is_cancelled() {
+    raise Cancelled(self.data_rows)
+  }
+  let eol = self.options.line_ending.as_str()
+  let out_delim = self.out_delimiter
+  self.parser.feed(chunk, eof~, (record_no, start_line, fields) => {
+    if cancel.is_cancelled() {
+      raise Cancelled(self.data_rows)
+    }
+    if !self.initialized {
+      let report = self.prepared.check_header(fields)
+      if !report.compatible {
+        raise IncompatibleHeader(report)
+      }
+      self.input_columns = fields.length()
+
+      // Index matched canonical columns -> input column index.
+      let matched_by_name : Map[String, Int32] = Map([])
+      let used_input = FixedArray::make(fields.length(), false)
+      for binding in report.mapping {
+        matched_by_name[binding.name] = binding.index
+        used_input[binding.index] = true
+      }
+
+      let extras : Array[(Int32, String)] = []
+      for i = 0; i < fields.length(); i = i + 1 {
+        if !used_input[i] {
+          extras.push((i, fields[i]))
+        }
+      }
+      if self.options.extra_columns is Reject && !extras.is_empty() {
+        raise RejectedExtraColumns(extras.map(fn(e) { e.1 }))
+      }
+
+      let plan : Array[ColumnPlanSource] = []
+      let headers : Array[String] = []
+      let mut mapped_count = 0
+      let mut defaulted_count = 0
+      for col in self.prepared.contract.columns {
+        headers.push(col.name)
+        match matched_by_name.get(col.name) {
+          Some(idx) => {
+            plan.push(FromInput(idx))
+            mapped_count += 1
+          }
+          None => {
+            let fallback = match self.options.defaults.get(col.name) {
+              Some(v) => v
+              None => ""
+            }
+            plan.push(DefaultValue(fallback))
+            defaulted_count += 1
+          }
+        }
+      }
+      let mut kept_extras = 0
+      let mut dropped_extras = 0
+      match self.options.extra_columns {
+        Keep =>
+          for pair in extras {
+            let (idx, name) = pair
+            headers.push(name)
+            plan.push(FromInput(idx))
+            kept_extras += 1
+          }
+        Drop => dropped_extras = extras.length()
+        Reject => ()
+      }
+
+      self.plan = plan
+      self.output_headers = headers
+      self.mapped_columns = mapped_count
+      self.defaulted_columns = defaulted_count
+      self.kept_extra_columns = kept_extras
+      self.dropped_extra_columns = dropped_extras
+      self.initialized = true
+
+      if self.options.write_bom {
+        self.out_buf.write_char('\u{feff}')
+        self.buffered_chars += 1
+      }
+      let header_line = format_csv_record(headers, out_delim)
+      self.out_buf.write_string(header_line)
+      self.out_buf.write_string(eol)
+      self.buffered_chars += header_line.length() + eol.length()
+      return
+    }
+
+    if fields.length() != self.input_columns {
+      raise RowWidthMismatch(
+        record_no,
+        start_line,
+        self.input_columns,
+        fields.length(),
+      )
+    }
+
+    let sep = out_delim.character()
+    for i = 0; i < self.plan.length(); i = i + 1 {
+      if i > 0 {
+        self.out_buf.write_char(sep)
+        self.buffered_chars += 1
+      }
+      let value = match self.plan[i] {
+        FromInput(idx) => fields[idx]
+        DefaultValue(v) => v
+      }
+      let formatted = format_csv_field(value, out_delim)
+      self.out_buf.write_string(formatted)
+      self.buffered_chars += formatted.length()
+    }
+    self.out_buf.write_string(eol)
+    self.buffered_chars += eol.length()
+    self.data_rows += 1
+    if self.buffered_chars >= 65536 {
+      self.flush_if_needed(false, on_output)
+    }
+  })
+  if eof {
+    self.flush_if_needed(true, on_output)
+  } else {
+    self.flush_if_needed(false, on_output)
+  }
+}
+
+///|
+/// Return summary statistics of the normalization run.
+pub fn CsvNormalizer::stats(self : CsvNormalizer) -> NormalizeStats {
+  {
+    input_columns: self.input_columns,
+    output_columns: self.output_headers.length(),
+    data_rows: self.data_rows,
+    mapped_columns: self.mapped_columns,
+    defaulted_columns: self.defaulted_columns,
+    kept_extra_columns: self.kept_extra_columns,
+    dropped_extra_columns: self.dropped_extra_columns,
+    output_delimiter: delimiter_name(self.out_delimiter),
+    output_headers: self.output_headers,
+  }
+}
+
+///|
+/// Convenience helper to normalize a complete in-memory CSV string in one call.
+pub fn PreparedContract::normalize_csv(
+  self : PreparedContract,
+  csv : String,
+  options~ : NormalizeOptions = NormalizeOptions::default(),
+) -> (String, NormalizeStats) raise NormalizeError {
+  let normalizer = CsvNormalizer::new(self, options~)
+  let out = StringBuilder()
+  normalizer.feed(csv, eof=true, fn(part) { out.write_string(part) })
+  (out.to_string(), normalizer.stats())
+}

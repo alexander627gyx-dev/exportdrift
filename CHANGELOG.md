@@ -1,5 +1,15 @@
 # 更新日志
 
+## 0.4.0 (2026-12-17)
+
+### 新增
+- **流式 CSV 解析与标准化 SDK（`normalize.mbt`）**：
+  - `CsvStreamParser`：跨任意文本块增量解析完整 RFC 4180 CSV 记录，正确处理 UTF-8 BOM、分块拆开的 CRLF、跨行字段、转义双引号、空字段与嵌套分隔符，并提供精确逻辑记录号与物理行列错误位置。
+  - `CsvNormalizer` 与 `PreparedContract::normalize_csv`：将别名转换为规范字段名、按契约声明顺序重排数据列、为缺失可选列填充默认值、支持额外列 `Keep`/`Drop`/`Reject` 策略与逗号/分号/制表符互转、逐行校验字段数并按 64 KiB 分块输出。
+- **`normalize` CLI 子命令**：
+  - 支持 `--out`（默认禁止覆盖已有文件，同目录独占暂存并 `fsync` 后原子发布，失败或取消零残留）、`--extra keep|drop|reject`、`--delimiter comma|semicolon|tab`、`--default <col=val>`、`--line-ending lf|crlf`、`--bom` 与 `--json`。
+  - 通过 200,000 行（10.80 MiB）与 1,000,000 行（53.98 MiB）真实大文件流式实测，峰值堆稳定在 15.94–18.80 MiB（见 `docs/benchmarks.md`）。
+
 ## 0.3.0 (2026-12-17)
 
 ### 新增
