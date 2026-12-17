@@ -55,8 +55,13 @@ function run(command, args, capture = false) {
 
 try {
   // Extraction can silently collapse duplicate paths into one file.
+  // On Windows, prefer System32 bsdtar so Git Bash's GNU tar never misreads
+  // drive letters (e.g. D:\...) as remote hostnames or fails on ZIP archives.
   const windows = process.platform === 'win32';
-  const tool = windows ? 'tar.exe' : 'unzip';
+  const systemTar = windows
+    ? join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe')
+    : '';
+  const tool = windows ? (existsSync(systemTar) ? systemTar : 'tar.exe') : 'unzip';
   const listing = run(tool, [windows ? '-tf' : '-Z1', archive], true);
   const remaining = new Set(expected);
   for (const path of listing.replace(/\r?\n$/, '').split(/\r?\n/)) {
