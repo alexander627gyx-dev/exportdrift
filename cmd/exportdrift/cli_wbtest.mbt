@@ -542,3 +542,224 @@ test "a two-byte UTF-8 character after the closing quote is a single position" {
     "unexpected text after a closing quote at position 4",
   )
 }
+
+///|
+extern "js" fn create_batch_dir(prefix : String) -> String =
+  #| (prefix) => {
+  #|   const fs = process.getBuiltinModule("node:fs");
+  #|   const path = process.getBuiltinModule("node:path");
+  #|   const dir = fs.mkdtempSync(path.join(process.getBuiltinModule("node:os").tmpdir(), prefix));
+  #|   return dir;
+  #| }
+
+///|
+extern "js" fn remove_dir_recursive(dir : String) -> Unit =
+  #| (dir) => {
+  #|   const fs = process.getBuiltinModule("node:fs");
+  #|   fs.rmSync(dir, { recursive: true, force: true });
+  #| }
+
+///|
+extern "js" fn write_nested_bytes(
+  root : String,
+  rel : String,
+  data : Bytes,
+) -> String =
+  #| (root, rel, data) => {
+  #|   const fs = process.getBuiltinModule("node:fs");
+  #|   const path = process.getBuiltinModule("node:path");
+  #|   const full = path.join(root, ...rel.split("/"));
+  #|   fs.mkdirSync(path.dirname(full), { recursive: true });
+  #|   fs.writeFileSync(full, data);
+  #|   return full;
+  #| }
+
+///|
+extern "js" fn path_exists(path : String) -> Bool =
+  #| (p) => process.getBuiltinModule("node:fs").existsSync(p)
+
+///|
+extern "js" fn read_utf8_file(path : String) -> String =
+  #| (p) => process.getBuiltinModule("node:fs").readFileSync(p, "utf8")
+
+///|
+test "batch CLI inspects nested directories, isolates errors, filters, and retries failed files" {
+  let dir = create_batch_dir("exportdrift-batch-e2e-")
+  errdefer remove_dir_recursive(dir)
+  ignore(
+    write_nested_bytes(
+      dir,
+      "2026/12/ok-baseline.csv",
+      @utf8.encode(
+        "transaction_id,amount,settled_at,note\nP1,10,2026-12-01,ok\n",
+      ),
+    ),
+  )
+  ignore(
+    write_nested_bytes(
+      dir,
+      "2026/12/ok-renamed.csv",
+      @utf8.encode(
+        "金额,交易编号,入账日期,extra\n10,P1,2026-12-01,x\n",
+      ),
+    ),
+  )
+  ignore(
+    write_nested_bytes(
+      dir,
+      "2026/12/broken-drift.csv",
+      @utf8.encode("transaction_id,settled_at\nP1,2026-12-01\n"),
+    ),
+  )
+  ignore(
+    write_nested_bytes(
+      dir,
+      "2026/12/broken-quote.csv",
+      @utf8.encode("\"transaction_id,amount\n"),
+    ),
+  )
+  ignore(
+    write_nested_bytes(dir, "2026/12/broken-utf8.csv", b"\xff\xfe,amount\n"),
+  )
+  ignore(
+    write_nested_bytes(
+      dir,
+      "2026/archive/old-bad.csv",
+      @utf8.encode("bad_only\n"),
+    ),
+  )
+  ignore(
+    write_nested_bytes(
+      dir,
+      "2026/12/notes.txt",
+      @utf8.encode("ignored text file\n"),
+    ),
+  )
+
+  let report_file = node_join_path(dir, "batch-report.json")
+  // Full scan excluding archive writes atomic report and returns exit code 1.
+  let first = command(
+    [
+      "batch", payments, dir, "--exclude-path", "**/archive/**", "--json", "--out",
+      report_file,
+    ],
+    1,
+  )
+  assert_eq(first.stdout, "")
+  assert_true(path_exists(report_file))
+
+  // Refuses to overwrite an existing --out target.
+  let overwrite = command(
+    [
+      "batch", payments, dir, "--exclude-path", "**/archive/**", "--json", "--out",
+      report_file,
+    ],
+    2,
+  )
+  assert_true(overwrite.stderr.contains("already exists"))
+
+  let saved_json = read_utf8_file(report_file)
+  let failed = @drift.extract_failed_paths(saved_json)
+  assert_eq(failed, [
+    "2026/12/broken-drift.csv", "2026/12/broken-quote.csv", "2026/12/broken-utf8.csv",
+  ])
+
+  // Filter to only ok-* files -> exit code 0 and text report passes.
+  let only_ok = command(
+    ["batch", payments, dir, "--name", "ok-*", "--path", "2026/12/*"],
+    0,
+  )
+  assert_true(only_ok.stdout.contains("Batch inspection PASSED"))
+  assert_true(only_ok.stdout.contains("compatible=2"))
+
+  // Repair all 3 failed files and retry solely from the saved JSON report.
+  for rel in failed {
+    ignore(
+      write_nested_bytes(
+        dir,
+        rel,
+        @utf8.encode("transaction_id,amount,settled_at\nP1,10,2026-12-01\n"),
+      ),
+    )
+  }
+  let retried = command(
+    ["batch", payments, dir, "--retry-from", report_file, "--json"],
+    0,
+  )
+  assert_true(retried.stdout.contains("\"compatible\": 3"))
+  assert_true(retried.stdout.contains("\"complete\": true"))
+  assert_true(retried.stdout.contains("\"cancelled\": false"))
+  remove_dir_recursive(dir)
+}
+
+///|
+test "batch CLI cancellation returns exit code 2 and never publishes partial output" {
+  let dir = create_batch_dir("exportdrift-batch-cancel-")
+  errdefer remove_dir_recursive(dir)
+  ignore(
+    write_nested_bytes(
+      dir,
+      "a.csv",
+      @utf8.encode("transaction_id,amount,settled_at\n"),
+    ),
+  )
+  ignore(
+    write_nested_bytes(
+      dir,
+      "b.csv",
+      @utf8.encode("transaction_id,amount,settled_at\n"),
+    ),
+  )
+  let out_file = node_join_path(dir, "never-created.json")
+  let opts = parse_batch_args([payments, dir, "--json", "--out", out_file][:])
+  let token = @drift.CancellationToken::new()
+  token.cancel()
+  let status = run_batch_with_cancel(opts, token)
+  assert_eq(status, 2)
+  assert_false(path_exists(out_file))
+  remove_dir_recursive(dir)
+}
+
+///|
+test "batch CLI scales cleanly across 250 real nested files with mixed faults" {
+  let dir = create_batch_dir("exportdrift-batch-scale-")
+  errdefer remove_dir_recursive(dir)
+  for i = 0; i < 245; i = i + 1 {
+    let bucket = i % 5
+    let rel = "shard-\{bucket}/export-\{i.to_string().pad_start(3, '0')}.csv"
+    let content = if i % 2 == 0 {
+      "transaction_id,amount,settled_at\nP\{i},10,2026-12-01\n"
+    } else {
+      "交易编号,金额,入账日期\nP\{i},20,2026-12-01\n"
+    }
+    ignore(write_nested_bytes(dir, rel, @utf8.encode(content)))
+  }
+  for j = 0; j < 5; j = j + 1 {
+    let rel = "faults/fault-\{j}.csv"
+    let payload = match j {
+      0 => @utf8.encode("transaction_id\n")
+      1 => @utf8.encode("\"unclosed,amount\n")
+      2 => b"\xff\xfe\n"
+      3 => @utf8.encode("\r\n")
+      _ => @utf8.encode("transaction_id,交易编号,amount,settled_at\n")
+    }
+    ignore(write_nested_bytes(dir, rel, payload))
+  }
+  let out = command(["batch", payments, dir, "--json"], 1)
+  let parsed = @json.parse(out.stdout, reject_duplicate_keys=true)
+  guard parsed is Object(root) else { fail("expected object") }
+  guard root.get("summary") is Some(summary_json) else {
+    fail("expected summary")
+  }
+  let summary : @drift.BatchSummary = @json.from_json(summary_json)
+  assert_eq(summary.total_discovered, 250)
+  assert_eq(summary.total_selected, 250)
+  assert_eq(summary.processed, 250)
+  assert_eq(summary.compatible, 245)
+  assert_eq(summary.incompatible, 2)
+  assert_eq(summary.parse_errors, 2)
+  assert_eq(summary.read_errors, 1)
+  assert_true(summary.complete)
+  assert_false(summary.cancelled)
+  remove_dir_recursive(dir)
+}

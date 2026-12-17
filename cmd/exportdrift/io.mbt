@@ -282,6 +282,273 @@ fn read_header(
 }
 
 ///|
+fn read_header_classified(
+  path : String,
+  delimiter : @drift.Delimiter,
+) -> @drift.BatchInput {
+  let max_bytes = 65536
+  let scanner = @drift.HeaderScanner::new(delimiter)
+  let mut completed : Int32? = None
+  let mut scanned = 0
+  let prefix = node_read_prefix(path, max_bytes, false, bytes => {
+    let skipped = if scanned == 0 { csv_bom_length(bytes) } else { 0 }
+    let raw = bytes[skipped:].to_owned()
+    try {
+      completed = scanner.feed(raw)
+      scanned += bytes.length()
+      completed is Some(_)
+    } catch {
+      _ => true
+    }
+  })
+  let io_err = prefix.error()
+  if !io_err.is_empty() {
+    return ReadFailure(io_err)
+  }
+  let text = prefix.text()
+  let skipped = csv_bom_length(text)
+  let length = if completed is Some(n) {
+    n
+  } else {
+    let tail = text[scanned.max(skipped):].to_owned()
+    let eof = prefix.eof()
+    let result = scanner.feed(tail, eof~) catch {
+      error => {
+        let raw = text[skipped:].to_owned()
+        let msg = header_error_message(error, raw, eof~) catch {
+          CliError(read_err) => return ReadFailure(read_err)
+        }
+        return ParseFailure(msg)
+      }
+    }
+    match result {
+      Some(n) => n
+      None => return ReadFailure("CSV header exceeds 65536 bytes")
+    }
+  }
+  if length + skipped > max_bytes {
+    return ReadFailure("CSV header exceeds 65536 bytes")
+  }
+  let bytes = text[:length + skipped].to_owned()
+  let decoded = node_decode_header(bytes, false)
+  let decode_err = decoded.error()
+  if !decode_err.is_empty() {
+    return ReadFailure(decode_err)
+  }
+  let parsed : Result[Array[String], @drift.HeaderError] = Ok(
+    @drift.parse_header(decoded.text(), delimiter),
+  ) catch {
+    error => Err(error)
+  }
+  match parsed {
+    Ok(header) => Header(header)
+    Err(error) => ParseFailure(error.description())
+  }
+}
+
+///|
+extern "js" fn node_scan_directory(root : String) -> String =
+  #| (root) => {
+  #|   try {
+  #|     if (typeof process.getBuiltinModule !== "function") {
+  #|       throw Error("ExportDrift requires Node.js 22.4 or newer");
+  #|     }
+  #|     const fs = process.getBuiltinModule("node:fs");
+  #|     const path = process.getBuiltinModule("node:path");
+  #|     const stat = fs.statSync(root);
+  #|     if (!stat.isDirectory()) throw Error("expected a directory");
+  #|     const files = [];
+  #|     const readErrors = {};
+  #|     const sanitize = (msg) => String(msg).replace(/[\u0000-\u001f]/g, ch => JSON.stringify(ch).slice(1, -1));
+  #|     function walk(absDir, relPrefix) {
+  #|       let entries;
+  #|       try {
+  #|         entries = fs.readdirSync(absDir, { withFileTypes: true });
+  #|       } catch (error) {
+  #|         const key = relPrefix === "" ? "." : relPrefix;
+  #|         readErrors[key] = sanitize(error.message);
+  #|         return;
+  #|       }
+  #|       entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  #|       for (const entry of entries) {
+  #|         const rel = relPrefix === "" ? entry.name : relPrefix + "/" + entry.name;
+  #|         const full = path.join(absDir, entry.name);
+  #|         if (entry.isDirectory()) {
+  #|           walk(full, rel);
+  #|         } else if (entry.isFile()) {
+  #|           files.push(rel);
+  #|         } else if (entry.isSymbolicLink()) {
+  #|           try {
+  #|             const targetStat = fs.statSync(full);
+  #|             if (targetStat.isFile()) {
+  #|               files.push(rel);
+  #|             }
+  #|           } catch (error) {
+  #|             files.push(rel);
+  #|             readErrors[rel] = sanitize(error.message);
+  #|           }
+  #|         }
+  #|       }
+  #|     }
+  #|     walk(root, "");
+  #|     return JSON.stringify({ error: "", files, read_errors: readErrors });
+  #|   } catch (error) {
+  #|     const message = String(error.message).replace(/[\u0000-\u001f]/g, ch => JSON.stringify(ch).slice(1, -1));
+  #|     return JSON.stringify({ error: message, files: [], read_errors: {} });
+  #|   }
+  #| }
+
+///|
+extern "js" fn node_join_path(root : String, rel : String) -> String =
+  #| (root, rel) => {
+  #|   const path = process.getBuiltinModule("node:path");
+  #|   if (path.isAbsolute(rel)) return rel;
+  #|   return path.join(root, ...rel.split("/"));
+  #| }
+
+///|
+extern "js" fn node_write_new_file(path : String, text : String) -> String =
+  #| (targetPath, text) => {
+  #|   const fs = process.getBuiltinModule("node:fs");
+  #|   const path = process.getBuiltinModule("node:path");
+  #|   let stagePath = "";
+  #|   try {
+  #|     if (fs.existsSync(targetPath)) {
+  #|       return "target file already exists (refusing to overwrite)";
+  #|     }
+  #|     const dir = path.dirname(targetPath);
+  #|     const base = path.basename(targetPath);
+  #|     const nonce = process.pid + "-" + Date.now() + "-" + Math.floor(Math.random() * 1e9);
+  #|     stagePath = path.join(dir, "." + base + ".exportdrift-stage-" + nonce);
+  #|     const fd = fs.openSync(stagePath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+  #|     try {
+  #|       const buf = Buffer.from(text, "utf8");
+  #|       let written = 0;
+  #|       while (written < buf.length) {
+  #|         written += fs.writeSync(fd, buf, written, buf.length - written);
+  #|       }
+  #|       fs.fsyncSync(fd);
+  #|     } finally {
+  #|       fs.closeSync(fd);
+  #|     }
+  #|     try {
+  #|       fs.linkSync(stagePath, targetPath);
+  #|       fs.unlinkSync(stagePath);
+  #|       stagePath = "";
+  #|     } catch (linkErr) {
+  #|       if (linkErr && linkErr.code === "EEXIST") {
+  #|         return "target file already exists (refusing to overwrite)";
+  #|       }
+  #|       // Fallback when hard links are unsupported on the filesystem.
+  #|       if (fs.existsSync(targetPath)) {
+  #|         return "target file already exists (refusing to overwrite)";
+  #|       }
+  #|       fs.renameSync(stagePath, targetPath);
+  #|       stagePath = "";
+  #|     }
+  #|     return "";
+  #|   } catch (error) {
+  #|     const message = String(error.message).replace(/[\u0000-\u001f]/g, ch => JSON.stringify(ch).slice(1, -1));
+  #|     return message;
+  #|   } finally {
+  #|     if (stagePath) {
+  #|       try { fs.unlinkSync(stagePath); } catch {}
+  #|     }
+  #|   }
+  #| }
+
+///|
+extern "js" fn node_read_utf8_limited(
+  path : String,
+  max_bytes : Int32,
+) -> IoResult =
+  #| (path, maxBytes) => {
+  #|   try {
+  #|     if (typeof process.getBuiltinModule !== "function") {
+  #|       throw Error("ExportDrift requires Node.js 22.4 or newer");
+  #|     }
+  #|     const fs = process.getBuiltinModule("node:fs");
+  #|     const stat = fs.statSync(path);
+  #|     if (!stat.isFile()) throw Error("expected a regular file");
+  #|     if (stat.size > maxBytes) {
+  #|       return { text: "", eof: false, error: "" };
+  #|     }
+  #|     const data = fs.readFileSync(path);
+  #|     if (data.length > maxBytes) {
+  #|       return { text: "", eof: false, error: "" };
+  #|     }
+  #|     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data);
+  #|     return { text, eof: true, error: "" };
+  #|   } catch (error) {
+  #|     const message = String(error.message).replace(/[\u0000-\u001f]/g, ch => JSON.stringify(ch).slice(1, -1));
+  #|     return { text: "", eof: false, error: message };
+  #|   }
+  #| }
+
+///|
+extern "js" fn node_install_cancel_hook(on_cancel : () -> Unit) -> () -> Unit =
+  #| (onCancel) => {
+  #|   const handler = () => { onCancel(); };
+  #|   process.on("SIGINT", handler);
+  #|   process.on("SIGTERM", handler);
+  #|   return () => {
+  #|     process.off("SIGINT", handler);
+  #|     process.off("SIGTERM", handler);
+  #|   };
+  #| }
+
+///|
+#derive(FromJson)
+priv struct DirScanResult {
+  error : String
+  files : Array[String]
+  read_errors : Map[String, String]
+}
+
+///|
+fn scan_directory(root : String) -> DirScanResult raise CliError {
+  let raw = node_scan_directory(root)
+  let parsed : DirScanResult = @json.from_json(@json.parse(raw)) catch {
+    error =>
+      raise CliError(
+        "Directory \{Json(root).stringify()}: \{error.to_string()}",
+      )
+  }
+  if !parsed.error.is_empty() {
+    raise CliError("Directory \{Json(root).stringify()}: \{parsed.error}")
+  }
+  parsed
+}
+
+///|
+fn read_retry_paths(path : String) -> Array[String] raise CliError {
+  let label = Json(path).stringify()
+  let max_mib = 16
+  let res = unpack(node_read_utf8_limited(path, max_mib * 1024 * 1024)) catch {
+    CliError(msg) => raise CliError("Batch report \{label}: \{msg}")
+  }
+  if !res.eof() {
+    raise CliError("Batch report \{label}: report exceeds \{max_mib} MiB")
+  }
+  @drift.extract_failed_paths(res.text()) catch {
+    @drift.InvalidContract(msg) =>
+      raise CliError("Batch report \{label}: \{diagnostic_detail(msg)}")
+    error =>
+      raise CliError(
+        "Batch report \{label}: \{diagnostic_detail(error.to_string())}",
+      )
+  }
+}
+
+///|
+fn write_report_safely(path : String, text : String) -> Unit raise CliError {
+  let err = node_write_new_file(path, text + "\n")
+  if !err.is_empty() {
+    raise CliError("Output \{Json(path).stringify()}: \{err}")
+  }
+}
+
+///|
 fn read_contract(path : String) -> @drift.PreparedContract raise {
   let path_label = Json(path).stringify()
   try {

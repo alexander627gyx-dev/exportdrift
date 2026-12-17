@@ -29,9 +29,12 @@ missing: skip missing_required
 
 ```sh
 node --test scripts/check-version.test.mjs
+moon fmt --check
 moon check --target js --deny-warn
+moon check --target wasm-gc --deny-warn
 moon build --target js
 moon test --target js --deny-warn
+moon test --target wasm-gc --deny-warn
 node scripts/smoke.mjs _build/js/debug/build/cmd/exportdrift/exportdrift.js
 ```
 
@@ -51,6 +54,7 @@ moon coverage report -f full_summary
 moon run --target js cmd/exportdrift -- snapshot examples/payments-baseline.csv
 moon run --target js cmd/exportdrift -- check examples/payments-contract.json examples/payments-renamed.csv --json
 moon run --target js cmd/exportdrift -- check examples/payments-contract.json examples/payments-broken.csv
+moon run --target js cmd/exportdrift -- batch examples/payments-contract.json examples --exclude-name "*broken*" --json
 ```
 
 | 命令 | 预期结果 |
@@ -58,8 +62,33 @@ moon run --target js cmd/exportdrift -- check examples/payments-contract.json ex
 | `snapshot` | 输出严格的 JSON 契约，列默认必填、禁止额外列、要求相对顺序 |
 | `check … payments-renamed.csv --json` | 三个规范字段分别映射到输入列 2、1、3，存在别名、额外列和重排，退出码为 0 |
 | `check … payments-broken.csv` | 两列都指向 `transaction_id`，且缺少 `amount`，退出码为 1 |
+| `batch … examples --exclude-name "*broken*" --json` | 递归扫描目录中符合筛选规则的 CSV，汇总各类状态并隔离单文件失败，全部兼容时退出码为 0 |
 
-可将 `snapshot` 的标准输出保存为 UTF-8 JSON，再添加允许的 `aliases`，按需设置额外列和顺序规则。`snapshot` 接受 `comma`、`semicolon` 或 `tab` 作为可选分隔符。`check` 的退出码 `0` 表示兼容，`1` 表示契约不兼容，`2` 表示参数无效、输入无效或读写失败。退出码为 `2` 时，诊断写入标准错误，输入文件错误会标明文件类型和路径。JSON 报告的位置从 0 开始，终端显示从 1 开始。下游应仅在 `compatible` 为 `true` 时使用映射。
+可将 `snapshot` 的标准输出保存为 UTF-8 JSON，再添加允许的 `aliases`，按需设置额外列和顺序规则。`snapshot` 接受 `comma`、`semicolon` 或 `tab` 作为可选分隔符。
+
+### 批量巡检参数（`batch`）
+
+```sh
+exportdrift batch <contract.json> <dir> \
+  [--ext <ext>] [--name <glob>] [--exclude-name <glob>] \
+  [--path <glob>] [--exclude-path <glob>] \
+  [--retry-from <report.json>] [--out <file>] [--progress] [--json]
+```
+
+- `--ext <ext>`：按扩展名筛选（大小写不敏感，可重复，默认 `.csv`；传入 `*` 表示不限扩展名）。
+- `--name` / `--exclude-name`：按文件名 Glob 规则（`*`, `?`）包含或排除（可重复）。
+- `--path` / `--exclude-path`：按相对 POSIX 路径 Glob 规则（`*`, `?`, `**`）包含或排除（可重复）。
+- `--retry-from <report.json>`：读取上一次保存的批量 JSON 报告，仅重新检查其中的非兼容、解析失败和读取失败文件。
+- `--out <file>`：仅当整个批次完整完成且未取消时，经同目录临时文件暂存并原子发布到目标路径；默认禁止覆盖已有文件。
+- `--progress`：将逐文件巡检进度写入标准错误流，不影响标准输出 JSON。
+
+### 退出码约定
+
+- `0`：单文件 `check` 兼容，或 `batch` 完整执行完毕且所有选中文件均兼容（无不兼容、无解析失败、无读取失败）。
+- `1`：存在契约漂移（`check`），或 `batch` 完整执行完毕但存在不兼容、解析失败或读取失败文件。
+- `2`：参数无效、契约或输入无效、读写失败、`--out` 目标已存在，或批次任务被取消（不会误报通过，也不会发布不完整报告）。
+
+退出码为 `2` 时，诊断写入标准错误，输入文件错误会标明文件类型和路径。JSON 报告的位置从 0 开始，终端显示从 1 开始。下游应仅在 `compatible` 为 `true`（或批量结果 `status` 为 `Compatible`）时使用映射。
 
 ## 使用场景
 
@@ -86,7 +115,7 @@ moon run --target js cmd/exportdrift -- check examples/payments-contract.json ex
 在调用方的 MoonBit 项目根目录安装：
 
 ```sh
-moon add alexander627gyx-dev/exportdrift@0.1.6
+moon add alexander627gyx-dev/exportdrift@0.2.0
 ```
 
 在调用方的 `moon.pkg` 中导入：
@@ -148,6 +177,28 @@ fn header_size() -> Int32? raise {
 ```
 
 长度按 Unicode 码点计算，包含文件开头的 BOM，不含记录终止符。扫描器只保存解析状态。需要列名时，保留已读取的文本并调用 `parse_header`。
+
+### 统一批量检查引擎与失败重检（0.2.0 新增）
+
+从 0.2.0 开始，核心库提供统一的 `PreparedContract::check_batch`、`PreparedContract::recheck_failed`、`BatchFilter` 与 `CancellationToken`，原生支持 JavaScript 与 Wasm GC 双后端，能够隔离单文件读取或解析错误、上报进度、支持取消与失败重检：
+
+```moonbit
+fn inspect_exports(
+  contract_json : String,
+  paths : Array[String],
+  load : (String) -> @drift.BatchInput,
+) -> @drift.BatchReport raise {
+  let prepared = @drift.PreparedContract::parse(contract_json)
+  let filter : @drift.BatchFilter = {
+    ..@drift.BatchFilter::default(),
+    exclude_paths: ["**/archive/**"],
+  }
+  let token = @drift.CancellationToken::new()
+  prepared.check_batch(paths, load, filter~, cancel=token)
+}
+```
+
+更多架构说明、性能测试数据与版本记录请参见 [docs/architecture.md](docs/architecture.md)、[docs/benchmarks.md](docs/benchmarks.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 验证和发布
 

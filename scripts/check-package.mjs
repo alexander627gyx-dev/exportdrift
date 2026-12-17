@@ -10,9 +10,11 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 // Keep the distribution explicit. Run moon info before packaging to generate
 // the library, CLI and example interface files in the checkout.
 const expected = new Set([
-  'LICENSE', 'README.md', 'moon.mod', 'moon.pkg', 'pkg.generated.mbti',
+  'LICENSE', 'README.md', 'CHANGELOG.md', 'moon.mod', 'moon.pkg', 'pkg.generated.mbti',
+  'batch.mbt', 'batch_test.mbt',
   'check.mbt', 'check_test.mbt', 'contract.mbt', 'contract_test.mbt',
   'header.mbt', 'header_test.mbt',
+  'docs/architecture.md', 'docs/benchmarks.md',
   'cmd/exportdrift/io.mbt', 'cmd/exportdrift/main.mbt', 'cmd/exportdrift/cli_wbtest.mbt',
   'cmd/exportdrift/moon.pkg', 'cmd/exportdrift/pkg.generated.mbti',
   'examples/payments-baseline.csv', 'examples/payments-broken.csv',
@@ -75,9 +77,12 @@ try {
   }
   if (expected.size) throw Error('Missing Mooncakes archive files: ' + [...expected].join(', '));
   run('moon', ['check', '--target', 'js', '--deny-warn']);
+  run('moon', ['check', '--target', 'wasm-gc', '--deny-warn']);
   run('moon', ['build', '--target', 'js']);
   run('moon', ['test', '--target', 'js', '--deny-warn']);
+  run('moon', ['test', '--target', 'wasm-gc', '--deny-warn']);
   run('moon', ['run', '--target', 'js', 'examples/batch']);
+  run('moon', ['run', '--target', 'wasm-gc', 'examples/batch']);
   run(process.execPath, ['scripts/smoke.mjs', '_build/js/debug/build/cmd/exportdrift/exportdrift.js']);
   console.log('Extracted Mooncakes archive passed the build and CLI checks.');
 } finally {

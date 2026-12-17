@@ -13,16 +13,19 @@ runs:
         curl --fail --silent --show-error --location https://cli.moonbitlang.com/install/unix.sh --output "$RUNNER_TEMP/install-moonbit.sh"
         bash "$RUNNER_TEMP/install-moonbit.sh"
         echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
-    - name: Check the compiler version and module
+    - name: Check the compiler version, formatting, and module
       shell: bash
       run: |
         node --test scripts/check-version.test.mjs
         node scripts/check-version.mjs
+        moon fmt --check
         moon check --target js --deny-warn
-    - name: Build the CLI and run MoonBit tests
+        moon check --target wasm-gc --deny-warn
+    - name: Build the CLI and run MoonBit tests (js & wasm-gc)
       shell: bash
       run: |
         moon build --target js
+        moon test --target wasm-gc --deny-warn
         moon test --target js --deny-warn --enable-coverage
         moon coverage report -f full_summary
     - name: Run the batch import example
