@@ -111,6 +111,7 @@ pub suberror NormalizeError {
   IncompatibleHeader(Report)
   RejectedExtraColumns(Array[String])
   UnknownDefaultColumn(String)
+  InvalidPolicyOption(String)
   Cancelled(Int32)
 }
 
@@ -133,6 +134,7 @@ pub fn NormalizeError::description(self : NormalizeError) -> String {
       names.map(fn(n) { Json(n).stringify() }).join(", ")
     UnknownDefaultColumn(name) =>
       "default value specified for undeclared column \{Json(name).stringify()}"
+    InvalidPolicyOption(msg) => "invalid check policy: \{msg}"
     Cancelled(rows) =>
       "normalization cancelled after \{rows} data row(s); output was not published"
   }
@@ -409,6 +411,7 @@ priv enum ColumnPlanSource {
 struct CsvNormalizer {
   prepared : PreparedContract
   options : NormalizeOptions
+  policy : CheckPolicy
   out_delimiter : Delimiter
   parser : CsvStreamParser
   mut initialized : Bool
@@ -428,7 +431,11 @@ struct CsvNormalizer {
 pub fn CsvNormalizer::new(
   prepared : PreparedContract,
   options~ : NormalizeOptions = NormalizeOptions::default(),
+  policy~ : CheckPolicy = CheckPolicy::default(),
 ) -> CsvNormalizer raise NormalizeError {
+  policy.validate() catch {
+    InvalidPolicy(msg) => raise InvalidPolicyOption(msg)
+  }
   // Validate that every configured default refers to a declared contract column.
   let declared : Map[String, Bool] = Map([])
   for col in prepared.contract.columns {
@@ -446,6 +453,7 @@ pub fn CsvNormalizer::new(
   {
     prepared,
     options,
+    policy,
     out_delimiter,
     parser: CsvStreamParser::new(prepared.separator()),
     initialized: false,
@@ -499,7 +507,9 @@ pub fn CsvNormalizer::feed(
       raise Cancelled(self.data_rows)
     }
     if !self.initialized {
-      let report = self.prepared.check_header(fields)
+      let report = self.prepared.check_header_with_policy(fields, self.policy) catch {
+        InvalidPolicy(msg) => raise InvalidPolicyOption(msg)
+      }
       if !report.compatible {
         raise IncompatibleHeader(report)
       }
@@ -636,8 +646,9 @@ pub fn PreparedContract::normalize_csv(
   self : PreparedContract,
   csv : String,
   options~ : NormalizeOptions = NormalizeOptions::default(),
+  policy~ : CheckPolicy = CheckPolicy::default(),
 ) -> (String, NormalizeStats) raise NormalizeError {
-  let normalizer = CsvNormalizer::new(self, options~)
+  let normalizer = CsvNormalizer::new(self, options~, policy~)
   let out = StringBuilder()
   normalizer.feed(csv, eof=true, fn(part) { out.write_string(part) })
   (out.to_string(), normalizer.stats())

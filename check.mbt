@@ -59,8 +59,70 @@ pub fn PreparedContract::check_csv(
 }
 
 ///|
+/// Compare header fields under the contract and an explicit validation policy.
+pub fn check_header_with_policy(
+  contract : Contract,
+  header : Array[String],
+  policy : CheckPolicy,
+) -> Report raise {
+  contract.prepare().check_header_with_policy(header, policy)
+}
+
+///|
+/// Parse the first logical record using the prepared delimiter and apply the
+/// given validation policy.
+pub fn PreparedContract::check_csv_with_policy(
+  self : PreparedContract,
+  csv : String,
+  policy : CheckPolicy,
+) -> Report raise {
+  policy.validate()
+  let header = parse_header(csv, self.separator())
+  self.check_header_with_policy(header, policy)
+}
+
+///|
+/// Check one header with explicit strictness, threshold, delimiter-mismatch,
+/// and suspicious-name validation rules.
+pub fn PreparedContract::check_header_with_policy(
+  self : PreparedContract,
+  header : Array[String],
+  policy : CheckPolicy,
+) -> Report raise PolicyError {
+  let base = self.check_header_base(header)
+  apply_policy_checks(self, header, base, policy)
+}
+
+///|
 /// Check one header without rebuilding the validated name index.
 pub fn PreparedContract::check_header(
+  self : PreparedContract,
+  header : Array[String],
+) -> Report {
+  let base = self.check_header_base(header)
+  // On non-empty headers with zero matched columns and no other blocking errors
+  // (e.g. all-optional contract with allow_extra=true), surface a non-blocking
+  // diagnostic while keeping lenient compatibility intact.
+  if !header.is_empty() &&
+    base.mapping.is_empty() &&
+    !base.issues.any(fn(i) { i.blocking }) {
+    let issues : Array[Issue] = []
+    for i in base.issues {
+      issues.push(i)
+    }
+    issues.push({
+      code: "zero_matched_columns",
+      name: "",
+      indices: [],
+      blocking: false,
+    })
+    return { compatible: base.compatible, mapping: base.mapping, issues, }
+  }
+  base
+}
+
+///|
+fn PreparedContract::check_header_base(
   self : PreparedContract,
   header : Array[String],
 ) -> Report {

@@ -112,6 +112,23 @@ exportdrift normalize <contract.json> <input.csv> --out <output.csv> \
 - `--default <column=value>`：为缺失可选字段指定填充值（可重复；未声明的列名会报错退出码 `2`）。
 - `--line-ending lf|crlf` 与 `--bom`：控制输出行尾格式及是否写入 UTF-8 BOM。
 
+### 严格模式与防误放行策略（0.5.0 新增）
+
+`check`、`batch` 与 `normalize` 共享同一套严格校验策略选项，可在自动化流程中避免因宽松契约、分隔符错配、隐形字符或拼写错误导致的静默误放行：
+
+```sh
+exportdrift check <contract.json> <csv> --strict --min-matched 2 --min-match-ratio 0.5 --json
+```
+
+- `--strict`：开启严格模式，同时启用：
+  - 禁止零匹配放行（`zero_matched_columns` 阻断，修复全可选 + `allow_extra=true` 契约放行无关文件的问题）；
+  - 检测疑似分隔符配置错误（`suspected_delimiter_mismatch`，例如用逗号契约检查分号分隔文件导致整行被解析为单列）；
+  - 拦截未匹配表头中的零宽/控制/双向控制字符（`invisible_char_header`）及首尾异常空白（`edge_whitespace_header`）；
+  - 拒绝契约 JSON 中的任何未知字段以及契约内含不可见字符/首尾空白的名称。
+- `--reject-unknown-fields`：单独要求契约 JSON 拒绝任何未知字段（默认宽松模式下仍会主动拦截疑似拼写错误如 `allow_extras`、`delimeter`、`requred` 并提示 `did you mean`，同时兼容 `description` 等元数据字段）。
+- `--no-zero-matches` / `--allow-zero-matches`：显式控制零匹配表头是否阻塞（可在 `--strict` 下按需显式放宽以兼容特定宽松配置）。
+- `--min-matched <n>` 与 `--min-match-ratio <0..1>`：设置最低匹配规范列数量与最低匹配比例（`min_matched_columns`、`min_match_ratio`）。
+
 ### 退出码约定
 
 - `0`：单文件 `check` 兼容、`batch` 完整通过，或 `diff` 无破坏性变更（且在启用 `--fail-on-review` 时无人工确认项）。
@@ -145,7 +162,7 @@ exportdrift normalize <contract.json> <input.csv> --out <output.csv> \
 在调用方的 MoonBit 项目根目录安装：
 
 ```sh
-moon add alexander627gyx-dev/exportdrift@0.4.0
+moon add alexander627gyx-dev/exportdrift@0.5.0
 ```
 
 在调用方的 `moon.pkg` 中导入：
@@ -255,6 +272,29 @@ fn rewrite_to_semicolon(contract_json : String, csv : String) -> String raise {
   normalized
 }
 ```
+
+### 严格策略校验与契约审计（0.5.0 新增）
+
+使用 `PreparedContract::parse_strict`、`audit_contract_json` 与 `check_header_with_policy` / `check_csv_with_policy` 在 SDK 中获得与 CLI 完全一致的防误放行保障：
+
+```moonbit
+fn strict_validate(contract_json : String, csv : String) -> @drift.Report raise {
+  let prepared = @drift.PreparedContract::parse_strict(contract_json)
+  let policy : @drift.CheckPolicy = {
+    ..@drift.CheckPolicy::strict(),
+    min_matched_columns: Some(2),
+    min_match_ratio: Some(0.5),
+  }
+  prepared.check_csv_with_policy(csv, policy)
+}
+```
+
+## 已知限制
+
+- 仅支持契约版本 `1` 与三种显式分隔符（`comma`、`semicolon`、`tab`）。
+- 仅支持 UTF-8 编码文本（可选文件开头单个 UTF-8 BOM）；非 UTF-8 编码会被报告为读取错误。
+- `check` / `batch` / `snapshot` 读取单个表头的字节上限为 64 KiB，契约 JSON 上限为 4 MiB；`normalize` 通过 64 KiB 流式读写支持远大于内存的 CSV 文件，但单条逻辑记录本身仍需能放入内存。
+- CLI 依赖 Node.js 22.4+（使用 `process.getBuiltinModule`）；核心库（表头解析、契约校验、批量引擎、契约差异、流式标准化与严格策略）纯 MoonBit 实现，原生兼容 JavaScript 与 Wasm GC 双后端。
 
 更多架构说明、性能测试数据与版本记录请参见 [docs/architecture.md](docs/architecture.md)、[docs/benchmarks.md](docs/benchmarks.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 

@@ -664,6 +664,14 @@ fn write_report_safely(path : String, text : String) -> Unit raise CliError {
 
 ///|
 fn read_contract(path : String) -> @drift.PreparedContract raise {
+  read_contract_with_options(path, @drift.ContractParseOptions::default())
+}
+
+///|
+fn read_contract_with_options(
+  path : String,
+  options : @drift.ContractParseOptions,
+) -> @drift.PreparedContract raise {
   let path_label = Json(path).stringify()
   try {
     // A 64 KiB CSV header can expand beyond 1 MiB in a pretty-printed snapshot.
@@ -674,7 +682,7 @@ fn read_contract(path : String) -> @drift.PreparedContract raise {
     if !prefix.eof() {
       raise CliError("contract exceeds \{max_mib} MiB")
     }
-    @drift.PreparedContract::parse(prefix.text())
+    @drift.PreparedContract::parse_with_options(prefix.text(), options)
   } catch {
     CliError(message) | @drift.InvalidContract(message) =>
       raise CliError("Contract \{path_label}: \{diagnostic_detail(message)}")

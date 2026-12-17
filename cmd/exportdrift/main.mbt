@@ -36,14 +36,167 @@ fn write_snapshot(path : String, delimiter : @drift.Delimiter) -> Int32 raise {
 }
 
 ///|
-fn check_files(
-  contract_path : String,
-  path : String,
-  as_json : Bool,
-) -> Int32 raise {
-  let contract = read_contract(contract_path)
-  let header = read_header(path, contract.separator())
-  let report = contract.check_header(header)
+priv struct PolicyBuilder {
+  mut strict : Bool
+  mut reject_unknown_fields : Bool
+  mut zero_override : Bool?
+  mut min_matched : Int32?
+  mut min_ratio : Double?
+}
+
+///|
+fn PolicyBuilder::new() -> PolicyBuilder {
+  {
+    strict: false,
+    reject_unknown_fields: false,
+    zero_override: None,
+    min_matched: None,
+    min_ratio: None,
+  }
+}
+
+///|
+fn parse_non_negative_int(raw : String, flag : String) -> Int32 raise CliError {
+  if raw.is_empty() {
+    raise CliError("invalid \{flag} value: expected non-negative integer")
+  }
+  let mut value : Int32 = 0
+  for ch in raw {
+    if ch < '0' || ch > '9' {
+      raise CliError(
+        "invalid \{flag} value \{Json(raw).stringify()}: expected non-negative integer",
+      )
+    }
+    let digit = ch.to_int() - '0'.to_int()
+    if value > 214748364 || (value == 214748364 && digit > 7) {
+      raise CliError("invalid \{flag} value: integer overflow")
+    }
+    value = value * 10 + digit
+  }
+  value
+}
+
+///|
+fn parse_ratio(raw : String, flag : String) -> Double raise CliError {
+  let parsed = @json.parse(raw) catch {
+    _ =>
+      raise CliError(
+        "invalid \{flag} value \{Json(raw).stringify()}: expected number between 0 and 1",
+      )
+  }
+  match parsed {
+    Number(v, ..) if !v.is_nan() && v >= 0.0 && v <= 1.0 => v
+    _ =>
+      raise CliError(
+        "invalid \{flag} value \{Json(raw).stringify()}: expected number between 0 and 1",
+      )
+  }
+}
+
+///|
+/// Try to consume a shared policy CLI flag at index `i`. Returns `Some(next_i)`
+/// if consumed, or `None` if the argument is not a policy flag.
+fn PolicyBuilder::try_consume(
+  self : PolicyBuilder,
+  args : ArrayView[String],
+  i : Int32,
+) -> Int32? raise CliError {
+  match args[i] {
+    "--strict" => {
+      self.strict = true
+      self.reject_unknown_fields = true
+      Some(i + 1)
+    }
+    "--reject-unknown-fields" => {
+      self.reject_unknown_fields = true
+      Some(i + 1)
+    }
+    "--no-zero-matches" => {
+      self.zero_override = Some(false)
+      Some(i + 1)
+    }
+    "--allow-zero-matches" => {
+      self.zero_override = Some(true)
+      Some(i + 1)
+    }
+    "--min-matched" => {
+      guard i + 1 < args.length() else {
+        raise CliError("missing value for --min-matched")
+      }
+      self.min_matched = Some(
+        parse_non_negative_int(args[i + 1], "--min-matched"),
+      )
+      Some(i + 2)
+    }
+    "--min-match-ratio" => {
+      guard i + 1 < args.length() else {
+        raise CliError("missing value for --min-match-ratio")
+      }
+      self.min_ratio = Some(parse_ratio(args[i + 1], "--min-match-ratio"))
+      Some(i + 2)
+    }
+    _ => None
+  }
+}
+
+///|
+fn PolicyBuilder::build(
+  self : PolicyBuilder,
+) -> (@drift.ContractParseOptions, @drift.CheckPolicy) raise CliError {
+  let parse_opts : @drift.ContractParseOptions = {
+    reject_unknown_fields: self.reject_unknown_fields,
+    reject_suspicious_names: self.strict,
+  }
+  let base = if self.strict {
+    @drift.CheckPolicy::strict()
+  } else {
+    @drift.CheckPolicy::default()
+  }
+  let allow_zero = match self.zero_override {
+    Some(v) => v
+    None => base.allow_zero_matches
+  }
+  let policy : @drift.CheckPolicy = {
+    ..base,
+    allow_zero_matches: allow_zero,
+    min_matched_columns: self.min_matched,
+    min_match_ratio: self.min_ratio,
+  }
+  policy.validate() catch {
+    @drift.InvalidPolicy(msg) => raise CliError(msg)
+  }
+  (parse_opts, policy)
+}
+
+///|
+fn check_files_with_args(rest : ArrayView[String]) -> Int32 raise {
+  let positional : Array[String] = []
+  let mut as_json = false
+  let pb = PolicyBuilder::new()
+  let mut i = 0
+  while i < rest.length() {
+    let arg = rest[i]
+    if arg == "--json" {
+      as_json = true
+      i += 1
+    } else if pb.try_consume(rest, i) is Some(next_i) {
+      i = next_i
+    } else if arg.has_prefix("-") {
+      raise CliError("Invalid arguments.\n\{usage()}")
+    } else {
+      positional.push(arg)
+      i += 1
+    }
+  }
+  guard positional.length() == 2 else {
+    raise CliError("Invalid arguments.\n\{usage()}")
+  }
+  let (parse_opts, policy) = pb.build()
+  let contract = read_contract_with_options(positional[0], parse_opts)
+  let header = read_header(positional[1], contract.separator())
+  let report = contract.check_header_with_policy(header, policy) catch {
+    @drift.InvalidPolicy(msg) => raise CliError(msg)
+  }
   if as_json {
     stdout(report.to_json().stringify(indent=2))
   } else {
@@ -82,6 +235,17 @@ fn print_report(report : @drift.Report) -> Unit {
       "ambiguous_column" => "input columns \{columns} all claim \{name}"
       "order_changed" =>
         "input columns \{columns} violate canonical relative order"
+      "zero_matched_columns" => "header matched zero declared contract columns"
+      "min_matched_columns" =>
+        "matched column count \{name} is below the configured minimum"
+      "min_match_ratio" =>
+        "matched column ratio \{name} is below the configured minimum"
+      "suspected_delimiter_mismatch" =>
+        "input columns \{columns} appear delimited by \{name} instead of the contract delimiter"
+      "invisible_char_header" =>
+        "invisible or control character in unmatched header \{name} at input column \{columns}"
+      "edge_whitespace_header" =>
+        "leading or trailing whitespace in unmatched header \{name} at input column \{columns}"
       _ => "column \{name}, input positions \{columns}"
     }
     // Batch adjacent lines so wide reports do not queue one write per issue.
@@ -111,6 +275,8 @@ priv struct BatchCliOptions {
   out_path : String?
   as_json : Bool
   show_progress : Bool
+  parse_opts : @drift.ContractParseOptions
+  policy : @drift.CheckPolicy
 }
 
 ///|
@@ -126,9 +292,14 @@ fn parse_batch_args(rest : ArrayView[String]) -> BatchCliOptions raise CliError 
   let mut out_path : String? = None
   let mut as_json = false
   let mut show_progress = false
+  let pb = PolicyBuilder::new()
   let mut i = 0
   while i < rest.length() {
     let arg = rest[i]
+    if pb.try_consume(rest, i) is Some(next_i) {
+      i = next_i
+      continue
+    }
     match arg {
       "--json" => {
         as_json = true
@@ -210,6 +381,7 @@ fn parse_batch_args(rest : ArrayView[String]) -> BatchCliOptions raise CliError 
   } else {
     extensions
   }
+  let (parse_opts, policy) = pb.build()
   {
     contract_path: positional[0],
     dir_path: positional[1],
@@ -222,6 +394,8 @@ fn parse_batch_args(rest : ArrayView[String]) -> BatchCliOptions raise CliError 
     out_path,
     as_json,
     show_progress,
+    parse_opts,
+    policy,
   }
 }
 
@@ -230,7 +404,7 @@ fn run_batch_with_cancel(
   opts : BatchCliOptions,
   cancel : @drift.CancellationToken,
 ) -> Int32 raise {
-  let contract = read_contract(opts.contract_path)
+  let contract = read_contract_with_options(opts.contract_path, opts.parse_opts)
   let separator = contract.separator()
   let mut read_errors : Map[String, String] = Map([])
   let (paths, filter) = match opts.retry_from {
@@ -262,7 +436,7 @@ fn run_batch_with_cancel(
   }
 
   let uninstall = node_install_cancel_hook(() => cancel.cancel())
-  let report = contract.check_batch(
+  let report = contract.check_batch_with_policy(
     paths,
     fn(rel_path) {
       if read_errors.get(rel_path) is Some(scan_err) {
@@ -271,6 +445,7 @@ fn run_batch_with_cancel(
       let full = node_join_path(opts.dir_path, rel_path)
       read_header_classified(full, separator)
     },
+    opts.policy,
     filter~,
     on_progress=fn(ev) {
       if opts.show_progress {
@@ -278,7 +453,12 @@ fn run_batch_with_cancel(
       }
     },
     cancel~,
-  )
+  ) catch {
+    @drift.InvalidPolicy(msg) => {
+      uninstall()
+      raise CliError(msg)
+    }
+  }
   uninstall()
 
   if report.summary.cancelled || !report.summary.complete {
@@ -411,6 +591,8 @@ priv struct NormalizeCliOptions {
   line_ending : @drift.LineEnding
   write_bom : Bool
   as_json : Bool
+  parse_opts : @drift.ContractParseOptions
+  policy : @drift.CheckPolicy
 }
 
 ///|
@@ -425,9 +607,14 @@ fn parse_normalize_args(
   let mut line_ending : @drift.LineEnding = Lf
   let mut write_bom = false
   let mut as_json = false
+  let pb = PolicyBuilder::new()
   let mut i = 0
   while i < rest.length() {
     let arg = rest[i]
+    if pb.try_consume(rest, i) is Some(next_i) {
+      i = next_i
+      continue
+    }
     match arg {
       "--json" => {
         as_json = true
@@ -505,6 +692,7 @@ fn parse_normalize_args(
   guard positional.length() == 2 && !out_path.is_empty() else {
     raise CliError("Invalid arguments.\n\{usage()}")
   }
+  let (parse_opts, policy) = pb.build()
   {
     contract_path: positional[0],
     input_path: positional[1],
@@ -515,6 +703,8 @@ fn parse_normalize_args(
     line_ending,
     write_bom,
     as_json,
+    parse_opts,
+    policy,
   }
 }
 
@@ -523,7 +713,7 @@ fn run_normalize_with_cancel(
   opts : NormalizeCliOptions,
   cancel : @drift.CancellationToken,
 ) -> Int32 raise {
-  let prepared = read_contract(opts.contract_path)
+  let prepared = read_contract_with_options(opts.contract_path, opts.parse_opts)
   let norm_opts : @drift.NormalizeOptions = {
     extra_columns: opts.extra_columns,
     output_delimiter: opts.output_delimiter,
@@ -531,7 +721,11 @@ fn run_normalize_with_cancel(
     line_ending: opts.line_ending,
     write_bom: opts.write_bom,
   }
-  let normalizer = @drift.CsvNormalizer::new(prepared, options=norm_opts) catch {
+  let normalizer = @drift.CsvNormalizer::new(
+    prepared,
+    options=norm_opts,
+    policy=opts.policy,
+  ) catch {
     error => raise CliError(error.description())
   }
   let uninstall = node_install_cancel_hook(() => cancel.cancel())
@@ -607,10 +801,10 @@ fn usage() -> String {
   (
     #|Usage:
     #|  exportdrift snapshot <csv> [comma|semicolon|tab]
-    #|  exportdrift check <contract.json> <csv> [--json]
-    #|  exportdrift batch <contract.json> <dir> [--ext <ext>] [--name <glob>] [--exclude-name <glob>] [--path <glob>] [--exclude-path <glob>] [--retry-from <report.json>] [--out <file>] [--progress] [--json]
+    #|  exportdrift check <contract.json> <csv> [--strict] [--reject-unknown-fields] [--no-zero-matches|--allow-zero-matches] [--min-matched <n>] [--min-match-ratio <0..1>] [--json]
+    #|  exportdrift batch <contract.json> <dir> [--ext <ext>] [--name <glob>] [--exclude-name <glob>] [--path <glob>] [--exclude-path <glob>] [--retry-from <report.json>] [--out <file>] [--progress] [--strict] [--min-matched <n>] [--min-match-ratio <0..1>] [--json]
     #|  exportdrift diff <old-contract.json> <new-contract.json> [--direction existing|downstream] [--fail-on-review] [--out <file>] [--json]
-    #|  exportdrift normalize <contract.json> <csv> --out <output.csv> [--extra keep|drop|reject] [--delimiter comma|semicolon|tab] [--default <col=val>] [--line-ending lf|crlf] [--bom] [--json]
+    #|  exportdrift normalize <contract.json> <csv> --out <output.csv> [--extra keep|drop|reject] [--delimiter comma|semicolon|tab] [--default <col=val>] [--line-ending lf|crlf] [--bom] [--strict] [--min-matched <n>] [--min-match-ratio <0..1>] [--json]
     #|Exit codes: 0 compatible; 1 drift, failed files, or breaking contract change; 2 invalid input, usage, I/O error, or cancelled.
   )
 }
@@ -621,8 +815,7 @@ fn run(args : Array[String]) -> Int32 raise {
     ["snapshot", csv] => write_snapshot(csv, @drift.Comma)
     ["snapshot", csv, delimiter] =>
       write_snapshot(csv, delimiter_named(delimiter))
-    ["check", contract, csv] => check_files(contract, csv, false)
-    ["check", contract, csv, "--json"] => check_files(contract, csv, true)
+    ["check", .. rest] => check_files_with_args(rest)
     ["batch", .. rest] => {
       let opts = parse_batch_args(rest)
       run_batch_with_cancel(opts, @drift.CancellationToken::new())

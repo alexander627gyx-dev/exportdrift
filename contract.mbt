@@ -192,20 +192,58 @@ fn version_is_one(number : String) -> Bool {
 
 ///|
 /// Decode and validate a JSON contract with an optional leading BOM.
-/// Duplicate object keys are rejected.
+/// Duplicate object keys and likely field typos are rejected.
 pub fn parse_contract(input : String) -> Contract raise {
   PreparedContract::parse(input).contract
 }
 
 ///|
+/// Decode and validate a JSON contract using explicit strictness options.
+pub fn parse_contract_with_options(
+  input : String,
+  options : ContractParseOptions,
+) -> Contract raise {
+  PreparedContract::parse_with_options(input, options).contract
+}
+
+///|
+/// Decode and validate a JSON contract in strict mode, rejecting any unknown
+/// fields as well as invisible or edge-whitespace column/alias names.
+pub fn parse_contract_strict(input : String) -> Contract raise {
+  PreparedContract::parse_strict(input).contract
+}
+
+///|
 /// Parse and validate once. Reuse the returned index across header checks.
 pub fn PreparedContract::parse(input : String) -> PreparedContract raise {
+  PreparedContract::parse_with_options(input, ContractParseOptions::default())
+}
+
+///|
+/// Parse and validate once in strict mode.
+pub fn PreparedContract::parse_strict(input : String) -> PreparedContract raise {
+  PreparedContract::parse_with_options(input, ContractParseOptions::strict())
+}
+
+///|
+/// Parse and validate once with explicit contract strictness options.
+pub fn PreparedContract::parse_with_options(
+  input : String,
+  options : ContractParseOptions,
+) -> PreparedContract raise {
   let content = if input.has_prefix("\u{feff}") { input[1:] } else { input[:] }
   let json = @json.parse(
     content,
     reject_duplicate_keys=true,
     preserve_number_repr=true,
   )
+  let key_diags : Array[ContractDiagnostic] = []
+  inspect_contract_json_keys(json, key_diags)
+  for diag in key_diags {
+    if options.reject_unknown_fields || diag.code == "contract_field_typo" {
+      raise InvalidContract("\{diag.pointer}: \{diag.message}")
+    }
+  }
   // Rounding or exponent clamping can change the value in either direction.
   if json is Object(fields) &&
     fields.get("version") is Some(Number(value, repr=Some(number))) {
@@ -217,7 +255,17 @@ pub fn PreparedContract::parse(input : String) -> PreparedContract raise {
     }
   }
   let contract : Contract = @json.from_json(json)
-  contract.prepare()
+  let prepared = contract.prepare()
+  if options.reject_suspicious_names {
+    let sem_diags : Array[ContractDiagnostic] = []
+    inspect_contract_semantics(contract, sem_diags)
+    for diag in sem_diags {
+      if diag.blocking_in_strict {
+        raise InvalidContract("\{diag.pointer}: \{diag.message}")
+      }
+    }
+  }
+  prepared
 }
 
 ///|

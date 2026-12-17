@@ -1,5 +1,16 @@
 # 更新日志
 
+## 0.5.0 (2026-12-17)
+
+### 新增与修复（防误放行加固）
+- **统一严格校验策略（`policy.mbt`）**：
+  - 新增 `CheckPolicy`（`CheckPolicy::default()` / `CheckPolicy::strict()`）、`ContractParseOptions`、`ContractDiagnostic` 与 `audit_contract_json`，供单文件检查、批量巡检、流式标准化 SDK 与 CLI 共享完全一致的校验语义。
+  - 修复全可选且 `allow_extra=true` 契约遇到零匹配表头时静默放行的问题：宽松模式显式记录 `zero_matched_columns` 诊断以兼容已有配置，严格模式（`--strict` / `--no-zero-matches`）直接阻塞拦截。
+  - 新增最低匹配字段数（`min_matched_columns` / `--min-matched`）与最低匹配比例（`min_match_ratio` / `--min-match-ratio`）门禁，并在启动前校验阈值合法性。
+  - 新增 JSON 契约未知字段与拼写错误检测：默认模式主动拦截疑似已知字段拼写错误（如 `allow_extras`、`delimeter`、`requred`）并给出 `did you mean` 建议；严格模式（`parse_contract_strict` / `--strict` / `--reject-unknown-fields`）拒绝一切未知 JSON 字段及含不可见字符/首尾异常空白的契约名称。
+  - 新增疑似分隔符错配启发式检测（`suspected_delimiter_mismatch`）以及未匹配表头中的不可见/零宽/控制字符（`invisible_char_header`）与首尾空白（`edge_whitespace_header`）结构化错误码。
+  - 完整保持原有公开 API、JSON 输出与退出码向后兼容。
+
 ## 0.4.0 (2026-12-17)
 
 ### 新增

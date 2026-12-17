@@ -11,12 +11,19 @@ exportdrift (core library, js + wasm-gc)
 ├── check.mbt     # 表头兼容性检查、列映射与阻塞/提示诊断生成
 ├── batch.mbt     # 无回溯 Glob 文件筛选、单文件失败隔离批量引擎、取消令牌与报告格式化
 ├── diff.mbt      # 双方向契约结构化差异分析、可确认重命名判定与不确定重命名候选提示
-└── normalize.mbt # 流式 RFC 4180 CSV 解析器 CsvStreamParser 与增量列重排/标准化引擎 CsvNormalizer
+├── normalize.mbt # 流式 RFC 4180 CSV 解析器 CsvStreamParser 与增量列重排/标准化引擎 CsvNormalizer
+└── policy.mbt    # 严格模式 CheckPolicy、契约未知字段与拼写检测、分隔符错配与异常名称诊断
 
 cmd/exportdrift (CLI executable, js / Node.js 22.4+)
 ├── io.mbt        # 受限流式表头读取、递归目录扫描、流式分块读写暂存发布、取消信号钩子
-└── main.mbt      # snapshot / check / batch / diff / normalize 参数解析与退出码约定
+└── main.mbt      # snapshot / check / batch / diff / normalize 统一策略参数解析与退出码约定
 ```
+
+## 防误放行与严格校验策略（0.5.0）
+
+1. **契约配置静态防护**：默认解析即主动拦截针对已知键的拼写错误（如 `delimeter`、`allow_extras`、`requred`）并给出 `did you mean` 建议，同时继续兼容 `description` 等文档字段；开启 `--strict` / `parse_contract_strict` 时拒绝任何未知 JSON 键以及契约中含不可见控制字符或首尾异常空白的列名与别名。
+2. **零匹配与覆盖率门禁**：当全可选且 `allow_extra=true` 的宽松契约遇到零匹配表头时，宽松模式输出非阻塞诊断 `zero_matched_columns`（兼容既有宽松配置），严格模式及 `--no-zero-matches` / `--min-matched` / `--min-match-ratio` 直接以阻塞错误拦截。
+3. **分隔符错配与异常名称拦截**：在严格模式下自动检测未匹配表头中是否包含其他候选分隔符（逗号/分号/制表符）切分后能命中契约列的字段（`suspected_delimiter_mismatch`），并拦截含零宽字符/控制符/双向控制符（`invisible_char_header`）及首尾异常空白（`edge_whitespace_header`）的未匹配表头。SDK 与 CLI 共用同一套 `CheckPolicy` 逻辑，保证校验语义完全一致。
 
 ## 流式 CSV 标准化与安全发布（0.4.0）
 

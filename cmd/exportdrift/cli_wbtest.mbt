@@ -932,3 +932,102 @@ test "normalize CLI rewrites real CSV, enforces no-overwrite, isolates errors, a
   assert_eq(read_utf8_file(in_path), raw_csv)
   remove_dir_recursive(dir)
 }
+
+///|
+test "strict mode, min match thresholds, contract typo detection, and delimiter mismatch work consistently across CLI commands" {
+  let loose_json =
+    #|{"version":1,"delimiter":"comma","allow_extra":true,"enforce_order":false,
+    #| "columns":[
+    #|   {"name":"transaction_id","aliases":["交易编号"],"required":false},
+    #|   {"name":"amount","aliases":["金额"],"required":false},
+    #|   {"name":"settled_at","aliases":["入账日期"],"required":false},
+    #|   {"name":"note","aliases":["备注"],"required":false}
+    #| ]}
+  let loose_path = fixture("loose-optional.json", loose_json)
+  let unrelated_csv = fixture("unrelated.csv", "foo,bar,baz\n1,2,3\n")
+  let wrong_delim_csv = fixture(
+    "wrong-delim.csv", "transaction_id;amount;settled_at\nP1;10;2026-12-01\n",
+  )
+  let partial_csv = fixture(
+    "partial.csv", "transaction_id,amount,extra\nP1,10,x\n",
+  )
+  let suspicious_csv = fixture(
+    "suspicious.csv", "transaction_id,amount\u{200b}, settled_at \nP1,10,2026-12-01\n",
+  )
+
+  // Lenient check keeps exit 0 on loose contract but emits zero_matched_columns info diagnostic.
+  let lenient_out = command(["check", loose_path, unrelated_csv], 0).stdout
+  assert_true(lenient_out.contains("INFO [zero_matched_columns]"))
+
+  // Strict check blocks zero-match, delimiter mismatch, and suspicious names with exit 1.
+  let strict_zero = command(["check", loose_path, unrelated_csv, "--strict"], 1).stdout
+  assert_true(strict_zero.contains("ERROR [zero_matched_columns]"))
+
+  let strict_delim = command(
+      ["check", loose_path, wrong_delim_csv, "--strict"],
+      1,
+    ).stdout
+  assert_true(strict_delim.contains("ERROR [suspected_delimiter_mismatch]"))
+  assert_true(strict_delim.contains("\"semicolon\""))
+
+  let strict_suspicious = command(
+      ["check", loose_path, suspicious_csv, "--strict"],
+      1,
+    ).stdout
+  assert_true(strict_suspicious.contains("ERROR [invisible_char_header]"))
+  assert_true(strict_suspicious.contains("ERROR [edge_whitespace_header]"))
+
+  // Threshold options enforce min matched count and ratio cleanly.
+  ignore(command(["check", loose_path, partial_csv, "--min-matched", "2"], 0))
+  let low_cnt = command(
+      ["check", loose_path, partial_csv, "--min-matched", "3"],
+      1,
+    ).stdout
+  assert_true(low_cnt.contains("ERROR [min_matched_columns]"))
+
+  ignore(
+    command(["check", loose_path, partial_csv, "--min-match-ratio", "0.5"], 0),
+  )
+  let low_ratio = command(
+      ["check", loose_path, partial_csv, "--min-match-ratio", "0.75"],
+      1,
+    ).stdout
+  assert_true(low_ratio.contains("ERROR [min_match_ratio]"))
+
+  // Contract typos fail even without --strict; unknown metadata fails with --strict / --reject-unknown-fields.
+  let typo_path = fixture(
+    "typo-contract.json",
+    loose_json.replace(
+      old="\"allow_extra\":true",
+      new="\"allow_extra\":true,\"allow_extras\":false",
+    ),
+  )
+  assert_true(
+    invalid_contract(typo_path).contains("did you mean \"allow_extra\""),
+  )
+
+  let meta_path = fixture(
+    "meta-contract.json",
+    loose_json.replace(old="{", new="{\"description\":\"demo\","),
+  )
+  ignore(command(["check", meta_path, partial_csv], 0))
+  let strict_meta = command(["check", meta_path, partial_csv, "--strict"], 2)
+  assert_true(
+    strict_meta.stderr.contains("unknown contract field \"description\""),
+  )
+
+  // Batch & normalize enforce identical --strict protection.
+  let dir = create_batch_dir("exportdrift-strict-e2e-")
+  errdefer remove_dir_recursive(dir)
+  ignore(write_nested_bytes(dir, "bad.csv", @utf8.encode("foo,bar\n1,2\n")))
+  ignore(command(["batch", loose_path, dir, "--strict"], 1))
+  let blocked_out = node_join_path(dir, "blocked.csv")
+  ignore(
+    command(
+      ["normalize", loose_path, unrelated_csv, "--out", blocked_out, "--strict"],
+      1,
+    ),
+  )
+  assert_false(path_exists(blocked_out))
+  remove_dir_recursive(dir)
+}

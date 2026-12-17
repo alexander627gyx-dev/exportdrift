@@ -16,6 +16,7 @@ const expected = new Set([
   'diff.mbt', 'diff_test.mbt',
   'header.mbt', 'header_test.mbt',
   'normalize.mbt', 'normalize_test.mbt',
+  'policy.mbt', 'policy_test.mbt',
   'docs/architecture.md', 'docs/benchmarks.md',
   'cmd/exportdrift/io.mbt', 'cmd/exportdrift/main.mbt', 'cmd/exportdrift/cli_wbtest.mbt',
   'cmd/exportdrift/moon.pkg', 'cmd/exportdrift/pkg.generated.mbti',

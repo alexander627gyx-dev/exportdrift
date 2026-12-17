@@ -438,6 +438,57 @@ pub fn BatchFilter::matches_path(self : BatchFilter, path : String) -> Bool {
 }
 
 ///|
+/// Inspect a collection of candidate file paths using a prepared contract and
+/// an explicit validation policy (validates policy thresholds upfront).
+pub fn PreparedContract::check_batch_with_policy(
+  self : PreparedContract,
+  paths : Array[String],
+  loader : (String) -> BatchInput,
+  policy : CheckPolicy,
+  filter~ : BatchFilter = BatchFilter::default(),
+  on_progress~ : (BatchProgress) -> Unit = _ => (),
+  cancel~ : CancellationToken = CancellationToken::new(),
+) -> BatchReport raise PolicyError {
+  policy.validate()
+  self.run_batch_internal(
+    paths,
+    loader,
+    Some(policy),
+    filter,
+    on_progress,
+    cancel,
+  )
+}
+
+///|
+/// Recheck only the failed files from a previous batch report with an explicit policy.
+pub fn PreparedContract::recheck_failed_with_policy(
+  self : PreparedContract,
+  previous : BatchReport,
+  loader : (String) -> BatchInput,
+  policy : CheckPolicy,
+  on_progress~ : (BatchProgress) -> Unit = _ => (),
+  cancel~ : CancellationToken = CancellationToken::new(),
+) -> BatchReport raise PolicyError {
+  let failed = previous.failed_paths()
+  let pass_all : BatchFilter = {
+    extensions: [],
+    include_names: [],
+    exclude_names: [],
+    include_paths: [],
+    exclude_paths: [],
+  }
+  self.check_batch_with_policy(
+    failed,
+    loader,
+    policy,
+    filter=pass_all,
+    on_progress~,
+    cancel~,
+  )
+}
+
+///|
 /// Inspect a collection of candidate file paths using a prepared contract.
 /// Per-file read or parse failures are isolated and recorded without aborting
 /// the remaining files. Cooperative cancellation stops cleanly and marks the
@@ -449,6 +500,19 @@ pub fn PreparedContract::check_batch(
   filter~ : BatchFilter = BatchFilter::default(),
   on_progress~ : (BatchProgress) -> Unit = _ => (),
   cancel~ : CancellationToken = CancellationToken::new(),
+) -> BatchReport {
+  self.run_batch_internal(paths, loader, None, filter, on_progress, cancel)
+}
+
+///|
+fn PreparedContract::run_batch_internal(
+  self : PreparedContract,
+  paths : Array[String],
+  loader : (String) -> BatchInput,
+  policy : CheckPolicy?,
+  filter : BatchFilter,
+  on_progress : (BatchProgress) -> Unit,
+  cancel : CancellationToken,
 ) -> BatchReport {
   let selected : Array[String] = []
   for path in paths {
@@ -465,6 +529,17 @@ pub fn PreparedContract::check_batch(
   let mut read_errors = 0
   let mut cancelled = false
 
+  fn evaluate_header(header : Array[String]) -> Report {
+    match policy {
+      Some(p) =>
+        // Policy has already been validated before starting the loop.
+        self.check_header_with_policy(header, p) catch {
+          _ => self.check_header(header)
+        }
+      None => self.check_header(header)
+    }
+  }
+
   for path in selected {
     if cancel.is_cancelled() {
       cancelled = true
@@ -480,7 +555,7 @@ pub fn PreparedContract::check_batch(
         { path, status: ParseError, report: None, error: Some(message), }
       }
       Header(header) => {
-        let report = self.check_header(header)
+        let report = evaluate_header(header)
         if report.compatible {
           compatible += 1
           { path, status: Compatible, report: Some(report), error: None, }
@@ -490,11 +565,14 @@ pub fn PreparedContract::check_batch(
         }
       }
       Csv(csv) => {
-        let parsed : Result[Report, HeaderError] = Ok(self.check_csv(csv)) catch {
+        let parsed : Result[Array[String], HeaderError] = Ok(
+          parse_header(csv, self.separator()),
+        ) catch {
           error => Err(error)
         }
         match parsed {
-          Ok(report) =>
+          Ok(header) => {
+            let report = evaluate_header(header)
             if report.compatible {
               compatible += 1
               { path, status: Compatible, report: Some(report), error: None, }
@@ -502,6 +580,7 @@ pub fn PreparedContract::check_batch(
               incompatible += 1
               { path, status: Incompatible, report: Some(report), error: None, }
             }
+          }
           Err(error) => {
             parse_errors += 1
             {
