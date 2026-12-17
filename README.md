@@ -55,6 +55,7 @@ moon run --target js cmd/exportdrift -- snapshot examples/payments-baseline.csv
 moon run --target js cmd/exportdrift -- check examples/payments-contract.json examples/payments-renamed.csv --json
 moon run --target js cmd/exportdrift -- check examples/payments-contract.json examples/payments-broken.csv
 moon run --target js cmd/exportdrift -- batch examples/payments-contract.json examples --exclude-name "*broken*" --json
+moon run --target js cmd/exportdrift -- diff examples/payments-contract.json examples/payments-contract.json --json
 ```
 
 | 命令 | 预期结果 |
@@ -63,6 +64,7 @@ moon run --target js cmd/exportdrift -- batch examples/payments-contract.json ex
 | `check … payments-renamed.csv --json` | 三个规范字段分别映射到输入列 2、1、3，存在别名、额外列和重排，退出码为 0 |
 | `check … payments-broken.csv` | 两列都指向 `transaction_id`，且缺少 `amount`，退出码为 1 |
 | `batch … examples --exclude-name "*broken*" --json` | 递归扫描目录中符合筛选规则的 CSV，汇总各类状态并隔离单文件失败，全部兼容时退出码为 0 |
+| `diff <old.json> <new.json> [--json]` | 结构化分析两份契约的字段、别名、必填性与策略变更并分级判定兼容性，存在破坏性变更时退出码为 1 |
 
 可将 `snapshot` 的标准输出保存为 UTF-8 JSON，再添加允许的 `aliases`，按需设置额外列和顺序规则。`snapshot` 接受 `comma`、`semicolon` 或 `tab` 作为可选分隔符。
 
@@ -82,10 +84,22 @@ exportdrift batch <contract.json> <dir> \
 - `--out <file>`：仅当整个批次完整完成且未取消时，经同目录临时文件暂存并原子发布到目标路径；默认禁止覆盖已有文件。
 - `--progress`：将逐文件巡检进度写入标准错误流，不影响标准输出 JSON。
 
+### 契约差异与兼容性分析（`diff`，0.3.0 新增）
+
+```sh
+exportdrift diff <old-contract.json> <new-contract.json> \
+  [--direction existing|downstream] [--fail-on-review] [--out <file>] [--json]
+```
+
+- `--direction existing`（默认）：校验**已有上游导出文件**在升级到新契约后是否继续兼容。
+- `--direction downstream`：校验**按新契约生成的新导出文件**是否兼容仍使用旧契约的下游消费者。
+- `--fail-on-review`：当存在需要人工确认的变更（如不确定的重命名候选 `rename_candidate` 或 `allow_extra=true` 下的列删除）时也返回退出码 `1`，用于更严格的 CI 门禁。
+- `--out <file>`：以安全暂存方式将完整差异报告写出到新文件（拒绝覆盖已有文件）。
+
 ### 退出码约定
 
-- `0`：单文件 `check` 兼容，或 `batch` 完整执行完毕且所有选中文件均兼容（无不兼容、无解析失败、无读取失败）。
-- `1`：存在契约漂移（`check`），或 `batch` 完整执行完毕但存在不兼容、解析失败或读取失败文件。
+- `0`：单文件 `check` 兼容、`batch` 完整通过，或 `diff` 无破坏性变更（且在启用 `--fail-on-review` 时无人工确认项）。
+- `1`：存在契约漂移（`check`）、`batch` 存在不兼容或失败文件，或 `diff` 检测到破坏性变更（可直接在 CI 中阻断合入）。
 - `2`：参数无效、契约或输入无效、读写失败、`--out` 目标已存在，或批次任务被取消（不会误报通过，也不会发布不完整报告）。
 
 退出码为 `2` 时，诊断写入标准错误，输入文件错误会标明文件类型和路径。JSON 报告的位置从 0 开始，终端显示从 1 开始。下游应仅在 `compatible` 为 `true`（或批量结果 `status` 为 `Compatible`）时使用映射。
@@ -115,7 +129,7 @@ exportdrift batch <contract.json> <dir> \
 在调用方的 MoonBit 项目根目录安装：
 
 ```sh
-moon add alexander627gyx-dev/exportdrift@0.2.0
+moon add alexander627gyx-dev/exportdrift@0.3.0
 ```
 
 在调用方的 `moon.pkg` 中导入：
@@ -195,6 +209,16 @@ fn inspect_exports(
   }
   let token = @drift.CancellationToken::new()
   prepared.check_batch(paths, load, filter~, cancel=token)
+}
+```
+
+### 契约版本差异分析（0.3.0 新增）
+
+使用 `diff_contracts` 或 `diff_contract_json` 比较两份 JSON 契约，区分 `Compatible`、`ManualReview` 与 `Breaking` 变更并给出迁移建议：
+
+```moonbit
+fn check_contract_upgrade(old_json : String, new_json : String) -> @drift.ContractDiff raise {
+  @drift.diff_contract_json(old_json, new_json, direction=ExistingExports)
 }
 ```
 

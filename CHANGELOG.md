@@ -1,5 +1,15 @@
 # 更新日志
 
+## 0.3.0 (2026-12-17)
+
+### 新增
+- **契约差异与兼容性分析 SDK（`diff.mbt`）**：
+  - 支持 `diff_contracts` / `diff_contract_json`，结构化检测字段增删、顺序变更、可确认重命名（`FieldRenamed`）、不确定重命名候选提示（`RenameCandidate`）、必填/可选转换、别名增删及跨字段别名重绑定（`AliasReassigned`）、以及分隔符/`allow_extra`/`enforce_order` 变化。
+  - 明确支持 `ExistingExports`（默认，兼容已有导出）与 `DownstreamConsumer`（兼容既有下游消费者）两种兼容性方向，分级输出 `Compatible` / `ManualReview` / `Breaking` 影响、变更原因与迁移建议。
+  - 新增 `PreparedContract::contract()` 只读访问器与确定性 JSON / `ContractDiff::format_text()` 文本输出。
+- **`diff` CLI 子命令**：
+  - 支持 `--direction existing|downstream`、`--fail-on-review`、`--out` 与 `--json`，存在破坏性契约变更时返回退出码 `1` 以便在 CI 中阻断合入。
+
 ## 0.2.0 (2026-12-17)
 
 ### 新增

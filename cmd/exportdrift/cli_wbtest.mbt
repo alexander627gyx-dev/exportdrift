@@ -763,3 +763,78 @@ test "batch CLI scales cleanly across 250 real nested files with mixed faults" {
   assert_false(summary.cancelled)
   remove_dir_recursive(dir)
 }
+
+///|
+test "diff CLI classifies compatible, manual-review, and breaking changes with CI exit codes" {
+  let old_contract = read_contract(payments).contract()
+  let compat_contract : @drift.Contract = {
+    ..old_contract,
+    columns: [
+      {
+        name: "payment_id",
+        aliases: ["transaction_id", "交易编号", "Payment ID"],
+        required: true,
+      },
+      old_contract.columns[1],
+      old_contract.columns[2],
+      old_contract.columns[3],
+      { name: "currency", aliases: ["币种"], required: false, },
+    ],
+  }
+  let review_contract : @drift.Contract = {
+    ..old_contract,
+    columns: [
+      old_contract.columns[0],
+      old_contract.columns[1],
+      old_contract.columns[2],
+      { name: "notes", aliases: [], required: false, },
+    ],
+  }
+  let breaking_contract : @drift.Contract = {
+    ..old_contract,
+    delimiter: "semicolon",
+    allow_extra: false,
+  }
+
+  let compat_path = fixture(
+    "diff-compat.json",
+    compat_contract.to_json().stringify(),
+  )
+  let review_path = fixture(
+    "diff-review.json",
+    review_contract.to_json().stringify(),
+  )
+  let breaking_path = fixture(
+    "diff-breaking.json",
+    breaking_contract.to_json().stringify(),
+  )
+
+  let ok_res = command(["diff", payments, compat_path, "--json"], 0)
+  let ok_diff : @drift.ContractDiff = @json.from_json(
+    @json.parse(ok_res.stdout, reject_duplicate_keys=true),
+  )
+  assert_false(ok_diff.is_breaking())
+
+  // Same evolution is breaking for downstream consumers still on old contract.
+  ignore(
+    command(["diff", payments, compat_path, "--direction", "downstream"], 1),
+  )
+
+  // Manual review passes by default (exit 0) and blocks CI with --fail-on-review (exit 1).
+  let review_text = command(["diff", payments, review_path], 0).stdout
+  assert_true(review_text.contains("MANUAL REVIEW"))
+  assert_true(review_text.contains("rename_candidate"))
+  ignore(command(["diff", payments, review_path, "--fail-on-review"], 1))
+
+  // Breaking contract returns exit 1 and writes stable JSON when --out is given.
+  let dir = create_batch_dir("exportdrift-diff-out-")
+  errdefer remove_dir_recursive(dir)
+  let out_path = node_join_path(dir, "diff.json")
+  ignore(
+    command(["diff", payments, breaking_path, "--json", "--out", out_path], 1),
+  )
+  assert_true(read_utf8_file(out_path).contains("\"DelimiterChanged\""))
+  // Invalid direction returns exit 2.
+  ignore(command(["diff", payments, compat_path, "--direction", "sideways"], 2))
+  remove_dir_recursive(dir)
+}

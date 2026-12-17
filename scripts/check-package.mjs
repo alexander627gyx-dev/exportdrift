@@ -13,6 +13,7 @@ const expected = new Set([
   'LICENSE', 'README.md', 'CHANGELOG.md', 'moon.mod', 'moon.pkg', 'pkg.generated.mbti',
   'batch.mbt', 'batch_test.mbt',
   'check.mbt', 'check_test.mbt', 'contract.mbt', 'contract_test.mbt',
+  'diff.mbt', 'diff_test.mbt',
   'header.mbt', 'header_test.mbt',
   'docs/architecture.md', 'docs/benchmarks.md',
   'cmd/exportdrift/io.mbt', 'cmd/exportdrift/main.mbt', 'cmd/exportdrift/cli_wbtest.mbt',

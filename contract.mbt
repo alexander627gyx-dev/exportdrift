@@ -124,6 +124,12 @@ pub fn PreparedContract::separator(self : PreparedContract) -> Delimiter {
 }
 
 ///|
+/// Return the validated contract snapshot held by this prepared contract.
+pub fn PreparedContract::contract(self : PreparedContract) -> Contract {
+  self.contract
+}
+
+///|
 fn Contract::prepare(self : Contract) -> PreparedContract raise ContractError {
   if self.version != 1 {
     raise InvalidContract("only contract version 1 is supported")
