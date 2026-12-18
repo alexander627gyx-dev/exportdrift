@@ -1,5 +1,10 @@
 # 更新日志
 
+## 0.7.1 (2026-12-18)
+
+- 补充仓库内开发历程与 AI 协作可解释性说明文档（`docs/development-history.md`）并在 `README.md` 增加索引说明。
+- 将 `docs/development-history.md` 纳入 `scripts/check-package.mjs` 发布包校验清单，并同步发布 `0.7.1` 补丁版以保持 GitHub、README 与 Mooncakes 分发包内容完全一致（库 API 与 CLI 行为相对 `0.7.0` 无变更）。
+
 ## 0.7.0 (2026-12-18)
 
 - 新增 `scan` 和 `--failures-only`，支持递归巡检、单文件失败隔离和相对路径汇总。原有 `batch` 的重试报告格式保持不变。

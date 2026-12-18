@@ -199,7 +199,7 @@ exportdrift check <contract.json> <csv> --strict --min-matched 2 --min-match-rat
 在调用方的 MoonBit 项目根目录安装：
 
 ```sh
-moon add alexander627gyx-dev/exportdrift@0.7.0
+moon add alexander627gyx-dev/exportdrift@0.7.1
 ```
 
 在调用方的 `moon.pkg` 中导入：
@@ -358,7 +358,7 @@ ExportDrift 的定位非常明确：**专注定期 CSV 导入前的表头契约�
 
 ## 开发历程与 AI 协作透明说明
 
-ExportDrift 自 2026-12-04 立项演进至 `v0.7.0`（32 个有效提交、13 个 Mooncakes 发布版本）。项目在开发过程中使用 AI 编程助手辅助实现、重构与边界测试扩展，需求边界、契约与兼容性语义、对抗缺陷复现以及每次发布的最终验收均由人工主导并负责；核心逻辑全部采用强类型、确定性的纯 MoonBit 实现（MoonBit 占比 97.27%），并通过 704 组双方向穷举健全性属性测试、双后端测试（JS 115 项 / Wasm GC 78 项 / CLI 子进程冒烟 37 项）、92.88% 覆盖率、百万行流式重解析验证与 Ubuntu/Windows 双平台 CI 保障结果可解释、可复现。完整的阶段演进、人机分工与 9 项真实踩坑修复复盘见 [docs/development-history.md](docs/development-history.md)。
+ExportDrift 自 2026-12-04 立项演进至 `v0.7.1`（34 个有效提交、14 个 Mooncakes 发布版本）。项目在开发过程中使用 AI 编程助手辅助实现、重构与边界测试扩展，需求边界、契约与兼容性语义、对抗缺陷复现以及每次发布的最终验收均由人工主导并负责；核心逻辑全部采用强类型、确定性的纯 MoonBit 实现（MoonBit 占比 97.27%），并通过 704 组双方向穷举健全性属性测试、双后端测试（JS 115 项 / Wasm GC 78 项 / CLI 子进程冒烟 37 项）、92.88% 覆盖率、百万行流式重解析验证与 Ubuntu/Windows 双平台 CI 保障结果可解释、可复现。完整的阶段演进、人机分工与 9 项真实踩坑修复复盘见 [docs/development-history.md](docs/development-history.md)。
 
 ## 验证和发布
 
