@@ -7,10 +7,14 @@ export function supported({ status, stdout, stderr }) {
   if (status !== 0) return false;
   let release;
   for (const text of (stdout + '\n' + stderr).split(/\r?\n/)) {
-    const token = line.exec(text.trim())?.[1];
-    if (!token) continue;
-    const match = version.exec(token);
-    if (!match) continue;
+    const trimmed = text.trim();
+    const token = line.exec(trimmed)?.[1];
+    const match = token && version.exec(token);
+    if (!match) {
+      // A malformed compiler version must not be masked by another tool's version.
+      if (/^moonc\s+(?:version:?\s+)?v?\d/.test(trimmed)) return false;
+      continue;
+    }
     const [, major, minor, patch, pre, build] = match;
     if (build && !build.split('.').every(valid)) return false;
     if (pre && pre.split('.').some(part => !valid(part) || /^0\d+$/.test(part))) return false;

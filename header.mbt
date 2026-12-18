@@ -87,7 +87,7 @@ pub fn HeaderScanner::feed(
   if self.completed is Some(length) {
     return Some(length)
   }
-  let result = self.scan(chunk, eof, _ => (), () => ())
+  let result = self.scan(chunk[:], eof, _ => ())
   self.completed = result
   result
 }
@@ -95,17 +95,22 @@ pub fn HeaderScanner::feed(
 ///|
 fn HeaderScanner::scan(
   self : HeaderScanner,
-  input : String,
+  input : StringView,
   eof : Bool,
-  write_char : (Char) -> Unit,
-  finish_field : () -> Unit,
+  finish_field : (Int32) -> Unit,
+  body~ : Bool = false,
 ) -> Int32? raise HeaderError {
   let mut state = self.state
   let mut length = self.length
   let mut bom = self.bom
   let separator = self.separator
+  // Field boundaries are slice offsets within this chunk. Diagnostics
+  // continue to count Unicode scalars across all chunks.
+  let mut offset = 0
   for ch in input {
-    if length == 0 && bom == 0 && ch == '\u{feff}' {
+    let start = offset
+    offset += ch.utf16_len()
+    if !body && length == 0 && bom == 0 && ch == '\u{feff}' {
       bom = 1
       continue
     }
@@ -114,17 +119,16 @@ fn HeaderScanner::scan(
     }
     if ch == '\r' || ch == '\n' {
       if state is Quoted {
-        write_char(ch)
         length += 1
         continue
       }
-      guard length > 0 else { raise EmptyHeader }
-      finish_field()
+      guard body || length > 0 else { raise EmptyHeader }
+      finish_field(start)
       return Some(length + bom)
     }
     length += 1
     if ch == separator && !(state is Quoted) {
-      finish_field()
+      finish_field(start)
       state = Start
       continue
     }
@@ -134,18 +138,11 @@ fn HeaderScanner::scan(
         if ch == '"' {
           raise UnexpectedQuote(length)
         }
-        write_char(ch)
         Unquoted
       }
       Quoted if ch == '"' => AfterQuote
-      Quoted => {
-        write_char(ch)
-        Quoted
-      }
-      AfterQuote if ch == '"' => {
-        write_char(ch)
-        Quoted
-      }
+      Quoted => Quoted
+      AfterQuote if ch == '"' => Quoted
       AfterQuote => raise TextAfterQuote(length)
     }
   }
@@ -155,12 +152,22 @@ fn HeaderScanner::scan(
     self.bom = bom
     return None
   }
-  guard length > 0 else { raise EmptyHeader }
+  guard body || length > 0 else { raise EmptyHeader }
   if state is Quoted {
     raise UnclosedQuote
   }
-  finish_field()
+  finish_field(offset)
   Some(length + bom)
+}
+
+///|
+// Only called for a complete, syntax-checked field.
+fn decode_field(raw : StringView) -> String {
+  if raw.has_prefix("\"") {
+    raw[1:raw.length() - 1].to_owned().replace_all(old="\"\"", new="\"")
+  } else {
+    raw.to_owned()
+  }
 }
 
 ///|
@@ -171,17 +178,12 @@ pub fn parse_header(
   delimiter : Delimiter,
 ) -> Array[String] raise HeaderError {
   let fields : Array[String] = []
-  let mut field = StringBuilder()
+  let mut start = if input.has_prefix("\u{feff}") { 1 } else { 0 }
   ignore(
-    HeaderScanner::new(delimiter).scan(
-      input,
-      true,
-      ch => field.write_char(ch),
-      () => {
-        fields.push(field.to_string())
-        field = StringBuilder()
-      },
-    ),
+    HeaderScanner::new(delimiter).scan(input[:], true, end => {
+      fields.push(decode_field(input[start:end]))
+      start = end + 1
+    }),
   )
   fields
 }

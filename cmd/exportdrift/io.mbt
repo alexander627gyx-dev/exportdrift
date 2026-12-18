@@ -130,7 +130,12 @@ extern "js" fn node_read_prefix(
   #|       fs.closeSync(fd);
   #|     }
   #|   } catch (error) {
-  #|     // Node includes the raw filename in filesystem diagnostics.
+  #|     // The caller supplies the display path. Node's message may include
+  #|     // an absolute filename, even for a relative directory report.
+  #|     if (error.code && error.path !== undefined) {
+  #|       const reason = error.syscall ? error.code + " (" + error.syscall + ")" : error.code;
+  #|       return { text: "", eof: false, error: reason };
+  #|     }
   #|     const message = String(error.message).replace(/[\u0000-\u001f]/g, ch => JSON.stringify(ch).slice(1, -1));
   #|     return { text: "", eof: false, error: message };
   #|   }
@@ -228,56 +233,18 @@ fn csv_bom_length(bytes : String) -> Int32 {
 fn read_header(
   path : String,
   delimiter : @drift.Delimiter,
+  display_path? : String,
 ) -> Array[String] raise CliError {
-  try {
-    let max_bytes = 65536
-    let scanner = @drift.HeaderScanner::new(delimiter)
-    let mut completed : Int32? = None
-    let mut scanned = 0
-    let prefix = unpack(
-      node_read_prefix(path, max_bytes, false, bytes => {
-        let skipped = if scanned == 0 { csv_bom_length(bytes) } else { 0 }
-        let raw = bytes[skipped:].to_owned()
-        try {
-          completed = scanner.feed(raw)
-          scanned += bytes.length()
-          completed is Some(_)
-        } catch {
-          // Replay just this failing chunk below, where the complete byte
-          // prefix is available to compute the diagnostic's scalar position.
-          _ => true
-        }
-      }),
-    )
-    let text = prefix.text()
-    let skipped = csv_bom_length(text)
-    let length = if completed is Some(n) {
-      n
-    } else {
-      let tail = text[scanned.max(skipped):].to_owned()
-      let eof = prefix.eof()
-      let result = scanner.feed(tail, eof~) catch {
-        error => {
-          let raw = text[skipped:].to_owned()
-          raise CliError(header_error_message(error, raw, eof~))
-        }
+  match read_header_classified(path, delimiter) {
+    Header(fields) => fields
+    Csv(text) =>
+      @drift.parse_header(text, delimiter) catch {
+        err => raise CliError(err.description())
       }
-      match result {
-        Some(n) => n
-        None => raise CliError("CSV header exceeds 65536 bytes")
-      }
-    }
-    if length + skipped > max_bytes {
-      raise CliError("CSV header exceeds 65536 bytes")
-    }
-    let bytes = text[:length + skipped].to_owned()
-    let header = unpack(node_decode_header(bytes, false)).text()
-    @drift.parse_header(header, delimiter) catch {
-      error => raise CliError(error.description())
-    }
-  } catch {
-    CliError(message) =>
-      raise CliError("CSV \{Json(path).stringify()}: \{message}")
+    ReadFailure(message) | ParseFailure(message) =>
+      raise CliError(
+        "CSV \{Json(display_path.unwrap_or(path)).stringify()}: \{message}",
+      )
   }
 }
 
@@ -350,8 +317,9 @@ fn read_header_classified(
 extern "js" fn node_scan_directory(
   root : String,
   sub_dirs_json : String,
+  csv_only : Bool,
 ) -> String =
-  #| (root, subDirsJson) => {
+  #| (root, subDirsJson, csvOnly) => {
   #|   const sanitize = (msg) => {
   #|     let text = String(msg).replace(/[\u0000-\u001f]/g, ch => JSON.stringify(ch).slice(1, -1));
   #|     if (root && root.length > 0) {
@@ -412,12 +380,12 @@ extern "js" fn node_scan_directory(
   #|         const full = path.join(absDir, entry.name);
   #|         if (entry.isDirectory()) {
   #|           walk(full, rel);
-  #|         } else if (entry.isFile()) {
+  #|         } else if (entry.isFile() && (!csvOnly || /\.csv$/i.test(entry.name))) {
   #|           if (!seenFiles.has(rel)) {
   #|             seenFiles.add(rel);
   #|             files.push(rel);
   #|           }
-  #|         } else if (entry.isSymbolicLink()) {
+  #|         } else if (!csvOnly && entry.isSymbolicLink()) {
   #|           try {
   #|             const targetStat = fs.statSync(full);
   #|             if (targetStat.isFile() && !seenFiles.has(rel)) {
@@ -469,39 +437,29 @@ extern "js" fn node_write_new_file(path : String, text : String) -> String =
   #|   const path = process.getBuiltinModule("node:path");
   #|   let stagePath = "";
   #|   try {
-  #|     if (fs.existsSync(targetPath)) {
+  #|     if (fs.lstatSync(targetPath, {throwIfNoEntry:false})) {
   #|       return "target file already exists (refusing to overwrite)";
   #|     }
   #|     const dir = path.dirname(targetPath);
   #|     const base = path.basename(targetPath);
   #|     const nonce = process.pid + "-" + Date.now() + "-" + Math.floor(Math.random() * 1e9);
-  #|     stagePath = path.join(dir, "." + base + ".exportdrift-stage-" + nonce);
-  #|     const fd = fs.openSync(stagePath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+  #|     const candidate = path.join(dir, "." + base + ".exportdrift-stage-" + nonce);
+  #|     const fd = fs.openSync(candidate, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+  #|     stagePath = candidate;
   #|     try {
   #|       const buf = Buffer.from(text, "utf8");
   #|       let written = 0;
   #|       while (written < buf.length) {
-  #|         written += fs.writeSync(fd, buf, written, buf.length - written);
+  #|         const n = fs.writeSync(fd, buf, written, buf.length - written);
+  #|         if (!n) throw Error("write made no progress");
+  #|         written += n;
   #|       }
   #|       fs.fsyncSync(fd);
   #|     } finally {
   #|       fs.closeSync(fd);
   #|     }
-  #|     try {
-  #|       fs.linkSync(stagePath, targetPath);
-  #|       fs.unlinkSync(stagePath);
-  #|       stagePath = "";
-  #|     } catch (linkErr) {
-  #|       if (linkErr && linkErr.code === "EEXIST") {
-  #|         return "target file already exists (refusing to overwrite)";
-  #|       }
-  #|       // Fallback when hard links are unsupported on the filesystem.
-  #|       if (fs.existsSync(targetPath)) {
-  #|         return "target file already exists (refusing to overwrite)";
-  #|       }
-  #|       fs.renameSync(stagePath, targetPath);
-  #|       stagePath = "";
-  #|     }
+  #|     // A rename fallback can overwrite a concurrently created target.
+  #|     fs.linkSync(stagePath, targetPath);
   #|     return "";
   #|   } catch (error) {
   #|     const message = String(error.message).replace(/[\u0000-\u001f]/g, ch => JSON.stringify(ch).slice(1, -1));
@@ -604,8 +562,13 @@ fn scan_directory(root : String) -> DirScanResult raise CliError {
 fn scan_directory_subset(
   root : String,
   sub_dirs : Array[String],
+  csv_only~ : Bool = false,
 ) -> DirScanResult raise CliError {
-  let raw = node_scan_directory(root, ToJson::to_json(sub_dirs).stringify())
+  let raw = node_scan_directory(
+    root,
+    ToJson::to_json(sub_dirs).stringify(),
+    csv_only,
+  )
   let parsed : DirScanResult = @json.from_json(@json.parse(raw)) catch {
     error =>
       raise CliError(
@@ -662,7 +625,7 @@ extern "js" fn node_stream_normalize(
   #|     }
   #|     const fs = process.getBuiltinModule("node:fs");
   #|     const path = process.getBuiltinModule("node:path");
-  #|     if (fs.existsSync(outputPath)) {
+  #|     if (fs.lstatSync(outputPath, {throwIfNoEntry:false})) {
   #|       return "IO:Output " + JSON.stringify(outputPath) + ": target file already exists (refusing to overwrite)";
   #|     }
   #|     const inFlags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
@@ -680,15 +643,18 @@ extern "js" fn node_stream_normalize(
   #|     }
   #|     const base = path.basename(outputPath);
   #|     const nonce = process.pid + "-" + Date.now() + "-" + Math.floor(Math.random() * 1e9);
-  #|     stagePath = path.join(resolvedOutDir, "." + base + ".exportdrift-stage-" + nonce);
-  #|     outFd = fs.openSync(stagePath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+  #|     const candidate = path.join(resolvedOutDir, "." + base + ".exportdrift-stage-" + nonce);
+  #|     outFd = fs.openSync(candidate, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+  #|     stagePath = candidate;
   #|
   #|     const writeChunk = (text) => {
   #|       try {
   #|         const buf = Buffer.from(text, "utf8");
   #|         let written = 0;
   #|         while (written < buf.length) {
-  #|           written += fs.writeSync(outFd, buf, written, buf.length - written);
+  #|           const n = fs.writeSync(outFd, buf, written, buf.length - written);
+  #|           if (!n) throw Error("write made no progress");
+  #|           written += n;
   #|         }
   #|         return "";
   #|       } catch (err) {
@@ -731,20 +697,8 @@ extern "js" fn node_stream_normalize(
   #|     fs.closeSync(outFd);
   #|     outFd = -1;
   #|
-  #|     try {
-  #|       fs.linkSync(stagePath, outputPath);
-  #|       fs.unlinkSync(stagePath);
-  #|       stagePath = "";
-  #|     } catch (linkErr) {
-  #|       if (linkErr && linkErr.code === "EEXIST") {
-  #|         return "IO:Output " + JSON.stringify(outputPath) + ": target file already exists (refusing to overwrite)";
-  #|       }
-  #|       if (fs.existsSync(outputPath)) {
-  #|         return "IO:Output " + JSON.stringify(outputPath) + ": target file already exists (refusing to overwrite)";
-  #|       }
-  #|       fs.renameSync(stagePath, outputPath);
-  #|       stagePath = "";
-  #|     }
+  #|     // A rename fallback can overwrite a concurrently created target.
+  #|     fs.linkSync(stagePath, outputPath);
   #|     return "";
   #|   } catch (error) {
   #|     return "IO:" + sanitize(error.message);

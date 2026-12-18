@@ -195,7 +195,16 @@ pub fn format_csv_record(
     if i > 0 {
       buf.write_char(sep)
     }
-    buf.write_string(format_csv_field(fields[i], delimiter))
+    let value = fields[i]
+    let encoded = format_csv_field(value, delimiter)
+    // A leading FEFF in the first name must survive a subsequent BOM-aware read.
+    if i == 0 && value.has_prefix("\u{feff}") && encoded == value {
+      buf.write_char('"')
+      buf.write_string(value)
+      buf.write_char('"')
+    } else {
+      buf.write_string(encoded)
+    }
   }
   buf.to_string()
 }

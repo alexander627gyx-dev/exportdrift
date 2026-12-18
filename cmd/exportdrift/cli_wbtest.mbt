@@ -37,7 +37,7 @@ extern "js" fn capture(
   #| }
 
 ///|
-fn command(args : Array[String], expected : Int32) -> Output raise {
+fn invoke_command(args : Array[String], expected : Int32) -> Output raise {
   let argv = ToJson::to_json(args).stringify()
   let output = capture(argv, () => execute(argv), (status, stdout, stderr) => {
     status,
@@ -45,6 +45,12 @@ fn command(args : Array[String], expected : Int32) -> Output raise {
     stderr,
   })
   assert_eq(output.status, expected, msg="\{argv} \{output.stderr}")
+  output
+}
+
+///|
+fn command(args : Array[String], expected : Int32) -> Output raise {
+  let output = invoke_command(args, expected)
   if expected == 2 {
     assert_eq(output.stdout, "")
     assert_false(output.stderr.is_empty())
@@ -61,8 +67,7 @@ extern "js" fn create_workspace() -> String =
   #|   const join = process.getBuiltinModule("node:path").join;
   #|   const dir = fs.mkdtempSync(join(process.getBuiltinModule("node:os").tmpdir(), "exportdrift-"));
   #|   process.once("exit", () => {
-  #|     for (const name of fs.readdirSync(dir)) fs.unlinkSync(join(dir, name));
-  #|     fs.rmdirSync(dir);
+  #|     fs.rmSync(dir, { recursive: true, force: true });
   #|   });
   #|   return dir;
   #| }
@@ -79,6 +84,7 @@ extern "js" fn write_fixture(
   #| (dir, name, data) => {
   #|   const fs = process.getBuiltinModule("node:fs");
   #|   const path = process.getBuiltinModule("node:path").join(dir, name);
+  #|   fs.mkdirSync(process.getBuiltinModule("node:path").dirname(path), { recursive: true });
   #|   fs.writeFileSync(path, data);
   #|   return path;
   #| }
@@ -1853,4 +1859,308 @@ test "CLI validates missing values, flag swallowing, duplicates, conflicts, and 
   assert_true(prog_out.stderr.contains("[1/1] compatible ok.csv"))
 
   remove_dir_recursive(dir)
+}
+
+///|
+test "option tokens cannot substitute for missing input or output paths" {
+  for
+    args in [
+      ["snapshot", "--help"],
+      ["check", payments, "--json"],
+      ["scan", payments, "--failures-only"],
+      ["diff", payments, "--json"],
+      ["normalize", "missing.json", baseline, "--json"],
+      ["normalize", "missing.json", baseline, "-h"],
+      ["normalize", "missing.json", baseline, ""],
+    ] {
+    ignore(command(args, 2))
+  }
+  let named = fixture("--json", "transaction_id,amount,settled_at")
+  assert_true(check_json(payments, named, 0).compatible)
+}
+
+///|
+extern "js" fn fixture_contents(path : String) -> String? =
+  #| path => {
+  #|   const fs = process.getBuiltinModule("node:fs");
+  #|   return fs.existsSync(path) ? fs.readFileSync(path, "utf8") : undefined;
+  #| }
+
+///|
+#derive(FromJson)
+priv struct ScanEntry {
+  path : String
+  status : String
+  report : Json
+  error : Json
+}
+
+///|
+#derive(FromJson)
+priv struct ScanSummary {
+  total : Int32
+  compatible : Int32
+  drift : Int32
+  errors : Int32
+}
+
+///|
+#derive(FromJson)
+priv struct ScanOutput {
+  files : Array[ScanEntry]
+  summary : ScanSummary
+}
+
+///|
+test "scan isolates malformed files, recurses, and sorts by relative path" {
+  let root = create_workspace()
+  let valid = "transaction_id,amount,settled_at\n"
+  ignore(write_fixture(root, "nested/末尾.CSV", @utf8.encode(valid)))
+  ignore(write_fixture(root, "a.csv", b"\"bad"))
+  ignore(write_fixture(root, "ignore.csv.txt", b"broken"))
+  ignore(write_fixture(root, "b.csv", b"amount\n"))
+  ignore(write_fixture(root, "nested/c.csv", b"\xff"))
+  let output = invoke_command(["scan", payments, root, "--json"], 2)
+  assert_eq(output.stderr, "")
+  let scan : ScanOutput = @json.from_json(
+    @json.parse(output.stdout, reject_duplicate_keys=true),
+  )
+  assert_eq(scan.files.map(f => f.path), [
+    "a.csv", "b.csv", "nested/c.csv", "nested/末尾.CSV",
+  ])
+  assert_eq(scan.files.map(f => f.status), [
+    "error", "drift", "error", "compatible",
+  ])
+  assert_true(
+    scan.files[0].error is String(message) && message.contains("unclosed quote"),
+  )
+  assert_true(scan.files[0].report is Null)
+  assert_true(
+    scan.files[0].error is String(detail) && detail.has_prefix("CSV \"a.csv\":"),
+  )
+  assert_true(
+    scan.files[2].error is String(reason) &&
+    reason == "CSV \"nested/c.csv\": invalid UTF-8",
+  )
+  assert_true(scan.files[1].report is { "compatible": false, .. })
+  assert_true(scan.files[3].report is { "compatible": true, .. })
+  assert_true(scan.files[3].error is Null)
+  let counts = scan.summary
+  assert_eq([counts.total, counts.compatible, counts.drift, counts.errors], [
+    4, 1, 1, 2,
+  ])
+  let human = invoke_command(["scan", payments, root], 2)
+  assert_true(human.stdout.contains("nested/末尾.CSV"))
+  assert_true(human.stderr.contains("invalid UTF-8"))
+}
+
+///|
+test "failures-only scan filters output without changing totals or exit status" {
+  let root = create_workspace()
+  let valid = b"transaction_id,amount,settled_at\n"
+  ignore(write_fixture(root, "a.csv", valid))
+  let args = ["scan", payments, root, "--json", "--failures-only"]
+  let clean = command(args, 0)
+  assert_true(
+    @json.parse(clean.stdout)
+    is { "files": [], "summary": { "total": 1, "compatible": 1, .. }, .. },
+  )
+  ignore(write_fixture(root, "b.csv", b"id"))
+  ignore(write_fixture(root, "nested/d.csv", valid))
+  let human = command(["scan", payments, root, "--failures-only"], 1)
+  assert_false(human.stdout.contains("a.csv"))
+  assert_true(human.stdout.contains("b.csv"))
+  ignore(write_fixture(root, "nested/c.csv", b"\xff"))
+  let partial = invoke_command(
+    ["scan", payments, root, "--failures-only", "--json"],
+    2,
+  )
+  let scan : ScanOutput = @json.from_json(@json.parse(partial.stdout))
+  assert_eq(scan.files.map(f => f.path), ["b.csv", "nested/c.csv"])
+  assert_eq(scan.files.map(f => f.status), ["drift", "error"])
+  let s = scan.summary
+  assert_eq([s.total, s.compatible, s.drift, s.errors], [4, 2, 1, 1])
+}
+
+///|
+test "scan recognizes empty directories, pure drift, success and root errors" {
+  let root = create_workspace()
+  assert_true(command(["scan", payments, root], 0).stdout.contains("Total 0"))
+  let path = write_fixture(
+    root, "export.csv", b"transaction_id,amount,settled_at",
+  )
+  assert_true(
+    command(["scan", payments, root], 0).stdout.contains("compatible 1"),
+  )
+  ignore(write_fixture(root, "bad.csv", b"id"))
+  assert_true(command(["scan", payments, root], 1).stdout.contains("drift 1"))
+  ignore(command(["scan", payments, path, "--json"], 2))
+  ignore(command(["scan", path, root, "--json"], 2))
+}
+
+///|
+test "diff reports both directions but exits for backward incompatibility" {
+  for flag in ["--fail-on-review", "--both"] {
+    ignore(command(["diff", payments, payments, "--both", flag], 2))
+  }
+  ignore(
+    command(
+      ["diff", payments, payments, "--direction", "existing", "--both"],
+      2,
+    ),
+  )
+  let strict = fixture("strict.json", snapshot(baseline).to_json().stringify())
+  let forward = command(["diff", strict, payments, "--both", "--json"], 0)
+  let json = @json.parse(forward.stdout)
+  assert_true(
+    json is { "backward_compatible": true, "forward_compatible": false, .. },
+  )
+  let reverse = command(["diff", payments, strict, "--both"], 1)
+  assert_true(reverse.stdout.contains("alias_removed"))
+  assert_true(reverse.stdout.contains("Backward compatible: false"))
+  let identical = command(["diff", payments, payments, "--both", "--json"], 0)
+  assert_true(@json.parse(identical.stdout) is { "changes": [], .. })
+  let invalid = fixture("v2.json", "{\"version\":2}")
+  let error = command(["diff", payments, invalid, "--json"], 2)
+  assert_true(error.stderr.contains("only contract version 1 is supported"))
+}
+
+///|
+test "both normalization modes protect a literal FEFF at the start of the canonical name" {
+  let schema = fixture(
+    "literal-bom.json",
+    (
+      #|{"version":1,"delimiter":"comma","columns":[{"name":"\ufeffid","aliases":["key"],"required":true}],"allow_extra":false,"enforce_order":false}
+    ),
+  )
+  let input = fixture("literal-bom.csv", "key\n001\n")
+  for mode in ["full", "reorder"] {
+    let output = workspace + "/literal-" + mode + ".csv"
+    let args = ["normalize", schema, input]
+    if mode == "full" {
+      args.push("--out")
+    }
+    args.push(output)
+    ignore(command(args, 0))
+    let report = check_json(schema, output, 0)
+    assert_eq(report.mapping[0].observed, "\u{feff}id")
+  }
+}
+
+///|
+test "normalize publishes one complete file and never replaces an existing path" {
+  let source = "examples/payments-renamed.csv"
+  let destination = workspace + "/normalized.csv"
+  let args = ["normalize", payments, source, destination]
+  assert_eq(command(args, 0).stdout, "")
+  let expected = "transaction_id,amount,settled_at,Currency\r\npay-001,42.50,2026-12-01,CNY\r\n"
+  assert_eq(fixture_contents(destination), Some(expected))
+  assert_true(check_json(payments, destination, 0).compatible)
+  assert_true(command(args, 2).stderr.contains("already exists"))
+  assert_eq(fixture_contents(destination), Some(expected))
+  let own = fixture("same.csv", "transaction_id,amount,settled_at")
+  ignore(command(["normalize", payments, own, own], 2))
+  assert_eq(fixture_contents(own), Some("transaction_id,amount,settled_at"))
+  let malformed = fixture(
+    "late-invalid.csv", "transaction_id,amount,settled_at\n1,2",
+  )
+  let conflict = command(["normalize", payments, malformed, destination], 2)
+  assert_true(conflict.stderr.contains("already exists"))
+  assert_eq(fixture_contents(destination), Some(expected))
+}
+
+///|
+test "streaming CLI handles split UTF-8 and discards temporary output on late errors" {
+  let root = create_workspace()
+  let prefix = "amount,transaction_id,settled_at\r\n"
+  let padding = "x".repeat(65535 - prefix.length() - 3)
+  let row = "1,\"\{padding}🧾\r\nz\",today\r\n"
+  let input = write_fixture(
+    root,
+    "large.csv",
+    @utf8.encode(prefix + row + "2,B,today"),
+  )
+  let destination = root + "/out.csv"
+  ignore(command(["normalize", payments, input, destination], 0))
+  assert_eq(
+    fixture_contents(destination),
+    Some(
+      "transaction_id,amount,settled_at\r\n\"\{padding}🧾\r\nz\",1,today\r\nB,2,today\r\n",
+    ),
+  )
+  let failed = root + "/failed.csv"
+  let bad = write_fixture(root, "late.csv", @utf8.encode(prefix + row + "2,B"))
+  assert_true(
+    command(["normalize", payments, bad, failed], 2).stderr.contains("record 3"),
+  )
+  let truncated = write_fixture(
+    root,
+    "tail.csv",
+    @utf8.encode(prefix + row) + b"\xf0\x9f",
+  )
+  assert_true(
+    command(["normalize", payments, truncated, failed], 2).stderr.contains(
+      "invalid UTF-8",
+    ),
+  )
+  assert_true(fixture_contents(failed) is None)
+  assert_false(has_temp_output(root))
+}
+
+///|
+extern "js" fn has_temp_output(dir : String) -> Bool =
+  #| dir => process.getBuiltinModule("node:fs").readdirSync(dir).some(name => name.includes(".exportdrift-stage-"))
+
+///|
+test "normalize enforces byte limits before and after expanding aliases" {
+  let destination = workspace + "/oversized-output.csv"
+  let name = "🧾".repeat(16384) + "x"
+  let schema = fixture(
+    "long-name.json",
+    "{\"version\":1,\"delimiter\":\"comma\",\"allow_extra\":false,\"enforce_order\":true,\"columns\":[{\"name\":\"\{name}\",\"required\":true,\"aliases\":[\"x\"]}]}",
+  )
+  let small = fixture("tiny.csv", "x\n1")
+  let large = fixture("big-header.csv", name)
+  let expanded = command(["normalize", schema, small, destination], 2)
+  assert_true(expanded.stderr.has_prefix("Output "))
+  assert_true(expanded.stderr.contains("65536 bytes"))
+  let original = command(["normalize", schema, large, destination], 2)
+  assert_true(original.stderr.has_prefix("CSV "))
+  assert_true(original.stderr.contains("65536 bytes"))
+  let huge = temporary_file(
+    "big-body.csv",
+    b"transaction_id,amount,settled_at\n" +
+    Bytes::make(16 * 1024 * 1024 + 1, 0x31),
+  )
+  assert_true(
+    command(["normalize", payments, huge, destination], 2).stderr.contains(
+      "record 2: exceeds 16777216 bytes",
+    ),
+  )
+  assert_true(fixture_contents(destination) is None)
+}
+
+///|
+test "normalize blocks malformed records and ambiguous headers without creating output" {
+  let destination = workspace + "/rejected.csv"
+  let broken = "examples/payments-broken.csv"
+  assert_true(
+    command(["normalize", payments, broken, destination], 1).stdout.contains(
+      "ambiguous_column",
+    ),
+  )
+  assert_true(fixture_contents(destination) is None)
+  let bad = fixture(
+    "bad-row.csv", "transaction_id,amount,settled_at\nA,10,x\nB,11",
+  )
+  assert_true(
+    command(["normalize", payments, bad, destination], 2).stderr.contains(
+      "record 3",
+    ),
+  )
+  let bytes = temporary_file(
+    "body-encoding.csv", b"transaction_id,amount,settled_at\n\xff",
+  )
+  ignore(command(["normalize", payments, bytes, destination], 2))
+  assert_true(fixture_contents(destination) is None)
 }

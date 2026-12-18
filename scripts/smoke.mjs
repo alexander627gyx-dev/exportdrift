@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
+import { mkdtempSync, readdirSync, rmdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 const cwd = fileURLToPath(new URL('../', import.meta.url));
@@ -23,6 +25,27 @@ if (unsupported.error) throw unsupported.error;
 assert.equal(unsupported.status, 2, unsupported.stderr);
 assert.equal(unsupported.stdout, '');
 assert.match(unsupported.stderr.trim(), /^Contract ".*": ExportDrift requires Node\.js 22\.4 or newer$/);
+
+// An unavailable hard link must never trigger a replacing rename.
+const staging = mkdtempSync(resolve(tmpdir(), 'exportdrift-link-'));
+try {
+  const target = resolve(staging, 'new.csv');
+  const inject = 'process.getBuiltinModule("node:fs").linkSync=()=>{throw Error("link unavailable")}';
+  for (const args of [
+    ['normalize', 'examples/payments-contract.json', 'examples/payments-renamed.csv', target],
+    ['diff', 'examples/payments-contract.json', 'examples/payments-contract.json', '--out', target],
+  ]) {
+    const failed = spawnSync(process.execPath, [
+      '--import', 'data:text/javascript,' + encodeURIComponent(inject), cli, ...args,
+    ], { cwd, encoding: 'utf8', timeout: options.timeout });
+    if (failed.error) throw failed.error;
+    assert.equal(failed.status, 2, failed.stderr);
+    assert.match(failed.stderr, /link unavailable/);
+    assert.deepEqual(readdirSync(staging), []);
+  }
+} finally {
+  rmdirSync(staging);
+}
 
 // Only the parent process can close the output pipe before a write.
 const child = spawn(process.execPath, [

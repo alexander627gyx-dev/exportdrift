@@ -70,6 +70,32 @@ moon run --target js cmd/exportdrift -- normalize examples/payments-contract.jso
 
 可将 `snapshot` 的标准输出保存为 UTF-8 JSON，再添加允许的 `aliases`，按需设置额外列和顺序规则。`snapshot` 接受 `comma`、`semicolon` 或 `tab` 作为可选分隔符。
 
+### 0.7.0 新增的三种用法
+
+在仓库根目录运行以下命令。第一条命令会找出示例目录中的冲突文件，因此预期退出码为 `1`。第二条命令对比同一契约，作为双向兼容的基准。第三条命令需要一个尚不存在的目标文件。
+
+```sh
+moon run --target js cmd/exportdrift -- scan examples/payments-contract.json examples --failures-only --json
+moon run --target js cmd/exportdrift -- diff examples/payments-contract.json examples/payments-contract.json --both --json
+moon run --target js cmd/exportdrift -- normalize examples/payments-contract.json examples/payments-renamed.csv reordered.csv
+moon run --target js cmd/exportdrift -- check examples/payments-contract.json reordered.csv --json
+```
+
+**目录巡检**　`scan <contract.json> <dir> [--failures-only] [--json]` 按相对路径递归检查 CSV 表头，忽略扩展名大小写并跳过目录内的符号链接。单个文件或子目录读取失败时，继续处理其他文件。JSON 的 `files` 逐项给出 `path`、`status`、`report`、`error`。状态为 `compatible`、`drift` 或 `error`。加上 `--failures-only` 只列问题条目，`summary` 仍统计全部结果。示例中 2 份兼容、1 份冲突。出现读取或解析错误时返回 `2`，只有契约冲突时返回 `1`，全部通过或没有 CSV 时返回 `0`。需要筛选、严格策略或重试报告时请用 `batch`。
+
+**双向兼容性**　`diff <old.json> <new.json> --both [--json] [--out <file>]` 同时检查两个方向的规范字段绑定。`backward_compatible` 要求旧契约接受的所有表头仍被新契约接受，已有规范字段仍指向原输入列。`forward_compatible` 交换新旧方向。分隔符改变按双向不兼容处理。规范名更换按删除旧列、添加新列处理。旧契约允许额外列时，给 `id` 增加别名 `key` 可能让合法的 `id,key` 出现歧义。`changes` 包含前后值、两个方向的影响，以及适用时从 0 开始的 `before_index`、`after_index`。终端位置从 1 开始。向后不兼容时返回 `1`，仅向前不兼容时返回 `0`。`--both` 与 `--direction`、`--fail-on-review` 互斥。原有的单向分级报告保持不变。
+
+**保留输入列的重排**　`normalize <contract.json> <input.csv> <output.csv>` 使用规范名和契约顺序，可修复单纯的顺序冲突，保留允许的额外列并按原顺序追加，缺席的可选列不填充。零匹配、缺必填列、歧义等会阻止输出。需要填充、删列或转换分隔符时请使用原有的 `--out` 模式。位置参数模式按 64 KiB 分块读取 UTF-8，输入和输出表头各限 64 KiB，单条输入记录限 16 MiB，保留字段值，使用 CRLF 记录终止符。示例输出如下。
+
+```csv
+transaction_id,amount,settled_at,Currency
+pay-001,42.50,2026-12-01,CNY
+```
+
+对于 `scan` 和位置参数重排，以连字符开头的路径请加 `./` 前缀。报告和 CSV 输出均须使用新路径，输出目录所在文件系统须支持硬链接。若校验或写入失败，程序会清理暂存文件。
+
+MoonBit 库中可调用 `old.diff(newer)` 获取 `BindingDiff`，两个参数均为 `PreparedContract`。使用 `prepared.reorder_csv(csv)` 重排字符串，或为每份文件创建 `prepared.reorderer(header_limit=65536, record_limit=16777216)`，逐块调用 `feed(chunk)`，最后调用 `feed("", eof=true)`。每次返回完整记录，发生 `ReorderError` 时应丢弃该文件之前返回的所有片段。
+
 ### 批量巡检参数（`batch`）
 
 ```sh
@@ -102,7 +128,7 @@ exportdrift diff <old-contract.json> <new-contract.json> \
 - `--fail-on-review`：当存在需要人工确认的变更（如 `allow_extra=true` 下新增别名、不确定重命名候选 `rename_candidate` 或允许额外列时的字段删除）时返回退出码 `1`，用于更严格的 CI 门禁。
 - `--out <file>`：以安全暂存方式将完整差异报告写出到新文件（拒绝覆盖已有文件）。
 
-### 流式 CSV 标准化输出（`normalize`，0.4.0 新增，0.6.0 默认防零匹配丢数）
+### 流式 CSV 标准化输出（`normalize --out`）
 
 ```sh
 exportdrift normalize <contract.json> <input.csv> --out <output.csv> \
@@ -113,7 +139,7 @@ exportdrift normalize <contract.json> <input.csv> --out <output.csv> \
 ```
 
 - **默认零匹配数据保护（0.6.0 加固）**：`normalize` 默认启用 `CheckPolicy::normalize_default()`（`allow_zero_matches: false`）。即使契约所有字段均为可选且 `allow_extra: true`，当输入 CSV 零规范列匹配时也会默认拒绝发布（退出码 `1`，不创建输出文件，不触碰源文件与已有目标文件），防止所有原始数据列被静默丢弃。`--default` 填充列不会掩盖零匹配，也不计入 `--min-matched` / `--min-match-ratio`。如确需零匹配转换，可显式传入 `--allow-zero-matches`，输出结果中会附带明确的数据丢失风险告警（JSON `warnings` 数组与文本 `WARNING:` 行）。
-- `--out <output.csv>`：必填目标文件；默认**禁止覆盖已有文件**，先流式写入同目录独占暂存文件并 `fsync`，全部校验无误后再原子发布。任何读取错误、行宽不匹配、契约不兼容或取消都会自动删除暂存文件且不损坏源文件。
+- `--out <output.csv>`：使用填充或转换选项时必填的目标文件。默认**禁止覆盖已有文件**，先流式写入同目录独占暂存文件并 `fsync`，全部校验无误后再原子发布。任何读取错误、行宽不匹配、契约不兼容或取消都会自动删除暂存文件且不损坏源文件。
 - `--extra keep|drop|reject`：额外列处理策略（默认 `drop` 丢弃额外列；`keep` 追加在规范列之后；`reject` 拒绝任何额外列并返回退出码 `1`）。
 - `--delimiter comma|semicolon|tab`：转换输出分隔符（默认沿用契约分隔符）。
 - `--default <column=value>`：为缺失可选字段指定填充值（不同列名可重复；同一列名重复或未声明列名均返回退出码 `2`）。
@@ -136,7 +162,7 @@ exportdrift check <contract.json> <csv> --strict --min-matched 2 --min-match-rat
 - `--reject-unknown-fields`：单独要求契约 JSON 拒绝任何未知字段（默认宽松模式下仍会主动拦截疑似拼写错误如 `allow_extras`、`delimeter`、`requred` 并提示 `did you mean`，同时兼容 `description` 等元数据字段）。
 - `--no-zero-matches` / `--allow-zero-matches`：显式控制零匹配表头是否阻塞（二者互斥，不可同时传入）。
 - `--min-matched <n>` 与 `--min-match-ratio <0..1>`：设置最低真实匹配规范列数量与最低匹配比例（`min_matched_columns`、`min_match_ratio`）。
-- **统一严格参数校验与连字符处理（0.6.0 加固）**：五个子命令统一拒绝缺失参数值、空值、无效数值、将后续标志（如 `--strict`、`--json`）误吞为前一个选项的值、重复的不可重复选项以及互斥选项组合；参数解析失败时直接返回退出码 `2` 且绝不创建任何输出文件或启动巡检。
+- **统一严格参数校验与连字符处理（0.6.0 加固）**：子命令统一拒绝缺失参数值、空值、无效数值、将后续标志（如 `--strict`、`--json`）误吞为前一个选项的值、重复的不可重复选项以及互斥选项组合；参数解析失败时直接返回退出码 `2` 且绝不创建任何输出文件或启动巡检。
   - 若选项值以 `-` 开头（如文件名筛选模式 `-*.csv` 或默认值 `-N/A`），请使用 `=` 形式传递：`--name=-*.csv`、`--default=note=-N/A`。
   - 若位置参数文件名以 `-` 开头（如 `-report.csv`），请在位置参数前加入 `--` 终止选项解析：`exportdrift snapshot -- -report.csv` 或 `exportdrift check contract.json -- -report.csv`。
 
@@ -173,7 +199,7 @@ exportdrift check <contract.json> <csv> --strict --min-matched 2 --min-match-rat
 在调用方的 MoonBit 项目根目录安装：
 
 ```sh
-moon add alexander627gyx-dev/exportdrift@0.6.0
+moon add alexander627gyx-dev/exportdrift@0.7.0
 ```
 
 在调用方的 `moon.pkg` 中导入：

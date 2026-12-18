@@ -281,21 +281,23 @@ pub fn PreparedContract::parse_with_options(
     reject_duplicate_keys=true,
     preserve_number_repr=true,
   )
-  let key_diags : Array[ContractDiagnostic] = []
-  inspect_contract_json_keys(json, key_diags)
-  for diag in key_diags {
-    if options.reject_unknown_fields || diag.code == "contract_field_typo" {
-      raise InvalidContract("\{diag.pointer}: \{diag.message}")
-    }
-  }
   // Rounding or exponent clamping can change the value in either direction.
   if json is Object(fields) &&
     fields.get("version") is Some(Number(value, repr=Some(number))) {
     let exact = version_is_one(number)
     if exact && value != 1.0 {
       fields["version"] = Json(1)
-    } else if !exact && value == 1.0 {
+    } else if !exact && value.trunc() == value {
+      // A future version need not have any of the version-1 fields.
+      // Reject it before attempting to decode that schema.
       raise InvalidContract("only contract version 1 is supported")
+    }
+  }
+  let key_diags : Array[ContractDiagnostic] = []
+  inspect_contract_json_keys(json, key_diags)
+  for diag in key_diags {
+    if options.reject_unknown_fields || diag.code == "contract_field_typo" {
+      raise InvalidContract("\{diag.pointer}: \{diag.message}")
     }
   }
   let contract : Contract = @json.from_json(json)

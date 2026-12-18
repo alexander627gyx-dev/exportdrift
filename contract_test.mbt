@@ -27,6 +27,20 @@ fn versioned_contract(version : String) -> String {
 }
 
 ///|
+test "reject incompatible versions before decoding a different schema" {
+  for version in ["2", "2.0", "20e-1", "-1"] {
+    let source = "{\"version\":\{version},\"fields\":[]}"
+    let result = Ok(@exportdrift.parse_contract(source)) catch { e => Err(e) }
+    assert_true(
+      result
+      is Err(
+        @exportdrift.InvalidContract("only contract version 1 is supported"),
+      ),
+    )
+  }
+}
+
+///|
 test "version 1 accepts equivalent JSON numbers without accepting rounding" {
   for
     version in [

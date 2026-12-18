@@ -788,6 +788,7 @@ fn run_batch_with_cancel(
 
 ///|
 priv struct DiffCliOptions {
+  both : Bool
   old_path : String
   new_path : String
   direction : @drift.CompatibilityDirection
@@ -800,6 +801,7 @@ priv struct DiffCliOptions {
 fn parse_diff_args(rest : ArrayView[String]) -> DiffCliOptions raise CliError {
   let positional : Array[String] = []
   let seen : Map[String, Bool] = Map([])
+  let mut both = false
   let mut direction : @drift.CompatibilityDirection = ExistingExports
   let mut fail_on_review = false
   let mut out_path : String? = None
@@ -820,6 +822,13 @@ fn parse_diff_args(rest : ArrayView[String]) -> DiffCliOptions raise CliError {
           require_no_inline_value(flag, inline_val)
           mark_unique_option(seen, flag)
           as_json = true
+          i += 1
+          continue
+        }
+        "--both" => {
+          require_no_inline_value(flag, inline_val)
+          mark_unique_option(seen, flag)
+          both = true
           i += 1
           continue
         }
@@ -864,7 +873,13 @@ fn parse_diff_args(rest : ArrayView[String]) -> DiffCliOptions raise CliError {
   }
   require_non_empty_positional(positional[0], "old contract path")
   require_non_empty_positional(positional[1], "new contract path")
+  if both && (seen.contains("--direction") || fail_on_review) {
+    raise CliError(
+      "--both cannot be combined with --direction or --fail-on-review",
+    )
+  }
   {
+    both,
     old_path: positional[0],
     new_path: positional[1],
     direction,
@@ -876,6 +891,9 @@ fn parse_diff_args(rest : ArrayView[String]) -> DiffCliOptions raise CliError {
 
 ///|
 fn diff_files(opts : DiffCliOptions) -> Int32 raise {
+  if opts.both {
+    return compare_bindings(opts)
+  }
   let old_contract = read_contract(opts.old_path).contract()
   let new_contract = read_contract(opts.new_path).contract()
   let diff = @drift.diff_contracts(
@@ -1164,19 +1182,51 @@ fn usage() -> String {
     #|Usage:
     #|  exportdrift snapshot [--] <csv> [comma|semicolon|tab]
     #|  exportdrift check <contract.json> <csv> [--strict] [--reject-unknown-fields] [--no-zero-matches|--allow-zero-matches] [--min-matched <n>] [--min-match-ratio <0..1>] [--json]
+    #|  exportdrift scan <contract.json> <dir> [--failures-only] [--json]
+    #|  exportdrift diff <old-contract.json> <new-contract.json> --both [--json] [--out <file>]
+    #|  exportdrift normalize <contract.json> <csv> <new-output.csv>
     #|  exportdrift batch <contract.json> <dir> [--ext <ext>] [--name <glob>] [--exclude-name <glob>] [--path <glob>] [--exclude-path <glob>] [--retry-from <report.json>] [--fail-on-empty] [--out <file>] [--progress] [--strict] [--min-matched <n>] [--min-match-ratio <0..1>] [--json]
     #|  exportdrift diff <old-contract.json> <new-contract.json> [--direction existing|downstream] [--fail-on-review] [--out <file>] [--json]
     #|  exportdrift normalize <contract.json> <csv> --out <output.csv> [--extra keep|drop|reject] [--delimiter comma|semicolon|tab] [--default <col=val>] [--line-ending lf|crlf] [--bom] [--strict] [--allow-zero-matches|--no-zero-matches] [--min-matched <n>] [--min-match-ratio <0..1>] [--json]
     #|Notes: Pass `--option=<value>` for hyphen-prefixed option values, and `--` before hyphen-prefixed positional file names.
+    #|For scan and positional normalize, prefix hyphen-leading paths with ./.
+    #|Positional normalize preserves extras and omits absent columns. --out fills absent optional columns.
+    #|diff --both checks binding preservation and exits 1 for backward incompatibility.
     #|Exit codes: 0 compatible; 1 drift, failed/incomplete batch, or breaking/reviewed contract change; 2 invalid input, usage, I/O error, or cancelled.
   )
 }
 
 ///|
 fn run(args : Array[String]) -> Int32 raise {
+  if args[:] is ["scan", contract, dir, ..] &&
+    (
+      contract.has_prefix("-") ||
+      dir.has_prefix("-") ||
+      contract.is_empty() ||
+      dir.is_empty()
+    ) {
+    raise CliError("Invalid arguments.\n" + usage())
+  }
   match args[:] {
     ["snapshot", .. rest] => write_snapshot(parse_snapshot_args(rest))
     ["check", .. rest] => check_files_with_args(rest)
+    ["scan", contract, directory] =>
+      scan_csv_directory(contract, directory, false)
+    ["scan", contract, directory, "--json"] =>
+      scan_csv_directory(contract, directory, true)
+    ["scan", contract, directory, "--failures-only"] =>
+      scan_csv_directory(contract, directory, false, failures_only=true)
+    ["scan", contract, directory, "--failures-only", "--json"]
+    | ["scan", contract, directory, "--json", "--failures-only"] =>
+      scan_csv_directory(contract, directory, true, failures_only=true)
+    ["normalize", contract, input, output] if !contract.has_prefix("-") &&
+      !input.has_prefix("-") &&
+      !output.has_prefix("-") => {
+      require_non_empty_positional(contract, "contract path")
+      require_non_empty_positional(input, "input path")
+      require_non_empty_positional(output, "output path")
+      reorder_file(contract, input, output)
+    }
     ["batch", .. rest] => {
       let opts = parse_batch_args(rest)
       run_batch_with_cancel(opts, @drift.CancellationToken::new())
