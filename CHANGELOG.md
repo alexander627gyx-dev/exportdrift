@@ -1,5 +1,10 @@
 # 更新日志
 
+## 0.7.2 (2026-12-18)
+
+- 新增一页式终审验收对照表 [docs/acceptance.md](docs/acceptance.md)，集中映射各项验收维度、一键复现命令、实测基线与高风险测试锚点，并在 `README.md` 与 `docs/development-history.md` 增加索引入口。
+- 将 `docs/acceptance.md` 纳入 `scripts/check-package.mjs` 打包校验清单，同步发布 `0.7.2` 补丁版以保持 GitHub、README 与 Mooncakes 分发包完全一致（库 API 与 CLI 行为相对 `0.7.0` 无变更）。
+
 ## 0.7.1 (2026-12-18)
 
 - 补充仓库内开发历程与 AI 协作可解释性说明文档（`docs/development-history.md`）并在 `README.md` 增加索引说明。
