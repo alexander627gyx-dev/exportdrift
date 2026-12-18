@@ -354,7 +354,11 @@ ExportDrift 的定位非常明确：**专注定期 CSV 导入前的表头契约�
 - **多后端宿主适配**：在 MoonBit 原生文件系统接口成熟后，评估提供不依赖 Node.js 的原生 CLI 构建目标，同时继续保持核心库 `js` 与 `wasm-gc` 双后端零依赖。
 - **批量标准化流水线**：结合 `batch` 失败隔离模型与 `normalize` 原子发布机制，提供目录级批量标准化与失败清单定向续跑。
 
-更多架构说明、性能测试数据与版本记录请参见 [docs/architecture.md](docs/architecture.md)、[docs/benchmarks.md](docs/benchmarks.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+更多架构说明、性能测试数据、开发历程与 AI 协作透明说明、版本记录请参见 [docs/architecture.md](docs/architecture.md)、[docs/benchmarks.md](docs/benchmarks.md)、[docs/development-history.md](docs/development-history.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+
+## 开发历程与 AI 协作透明说明
+
+ExportDrift 自 2026-12-04 立项演进至 `v0.7.0`（32 个有效提交、13 个 Mooncakes 发布版本）。项目在开发过程中使用 AI 编程助手辅助实现、重构与边界测试扩展，需求边界、契约与兼容性语义、对抗缺陷复现以及每次发布的最终验收均由人工主导并负责；核心逻辑全部采用强类型、确定性的纯 MoonBit 实现（MoonBit 占比 97.27%），并通过 704 组双方向穷举健全性属性测试、双后端测试（JS 115 项 / Wasm GC 78 项 / CLI 子进程冒烟 37 项）、92.88% 覆盖率、百万行流式重解析验证与 Ubuntu/Windows 双平台 CI 保障结果可解释、可复现。完整的阶段演进、人机分工与 9 项真实踩坑修复复盘见 [docs/development-history.md](docs/development-history.md)。
 
 ## 验证和发布
 
