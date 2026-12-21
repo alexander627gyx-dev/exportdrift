@@ -1,6 +1,6 @@
 # ExportDrift 开发历程与 AI 协作可解释说明
 
-本文档记录 ExportDrift 从 `2026-12-04` 立项原型演进至 `v0.7.2` 的完整开发历程、AI 辅助开发边界与人机分工、可解释性工程原则、对抗测试中暴露并修复的实际缺陷，以及可供评审者独立复现的验证证据（一页式终审验收索引另见 [docs/acceptance.md](./acceptance.md)）。
+本文档记录 ExportDrift 从 `2026-12-04` 立项原型演进至 `v0.7.3` 的完整开发历程、AI 辅助开发边界与人机分工、可解释性工程原则、对抗测试中暴露并修复的实际缺陷，以及可供评审者独立复现的验证证据（一页式终审验收索引另见 [docs/acceptance.md](./acceptance.md)）。
 
 ---
 
@@ -29,7 +29,7 @@ ExportDrift 面向定期数据导出场景中的一个高频痛点：**财务对
 
 ExportDrift 将“可解释性”落实在类型系统、算法确定性与可证伪测试三个层面：
 
-1. **MoonBit 强类型与显式错误建模**：核心库采用纯 MoonBit 编写（`0.7.0` 实测 MoonBit 源码占比 **97.27%**，23 个 `.mbt` 文件），将所有语法、契约、策略、标准化、重排与重试异常编码为显式代数类型与错误类型：
+1. **MoonBit 强类型与显式错误建模**：核心库采用纯 MoonBit 编写（`v0.7.3` 按 LF 字节实测 MoonBit 源码占比 **97.25%**，24 个 `.mbt` 文件），将所有语法、契约、策略、标准化、重排与重试异常编码为显式代数类型与错误类型：
    - 独立错误域：`HeaderError`、`ContractError`、`PolicyError`、`NormalizeError`、`ReorderError`、`RetryReportError`；
    - 结构化诊断码而非模糊提示：如 `ambiguous_column`、`zero_matched_columns`、`suspected_delimiter_mismatch`、`invisible_char_header`、`edge_whitespace_header`、`min_matched_columns`、`min_match_ratio`；
    - 完备性状态显式分离：`BatchStatus`（4 类文件状态）+ `ScanError`（3 类目录扫描错误）+ `BatchSummary`（显式拆出 `finished`、`scan_complete`、`complete`、`empty_failed`、`empty_reason`）。
@@ -52,7 +52,7 @@ ExportDrift 将“可解释性”落实在类型系统、算法确定性与可�
 
 ## 3. 版本演进与完整开发历程
 
-仓库自 `2026-12-04` 立项演进至 `2026-12-18`，累计 **35 个有效提交**（无空提交或人为拆碎提交）与 **15 个 Mooncakes 公开发布版本（`0.1.0` → `0.7.2`）**：
+仓库自 `2026-12-04` 立项演进至 `2026-12-21`，累计 **36 个有效提交**（无空提交或人为拆碎提交）与 **16 个 Mooncakes 公开发布版本（`0.1.0` → `0.7.3`）**：
 
 | 阶段 | 时间 | 版本范围 | 代表性提交 | 核心里程碑与工程演进 |
 | --- | --- | --- | --- | --- |
@@ -63,7 +63,8 @@ ExportDrift 将“可解释性”落实在类型系统、算法确定性与可�
 | **阶段 4：流式 CSV 列重排与标准化输出** | 2026-12-17 | `v0.4.0` | `2898cdc` | 新增 `normalize.mbt`（`CsvStreamParser` + `CsvNormalizer`）与 `normalize` CLI，支持 64 KiB 分块流式读写、跨块 CRLF/多行引号、行宽精确定位校验、默认值填充、分隔符转换与安全暂存发布；完成 100 万行大文件实测。 |
 | **阶段 5：严格模式、防误放行与双平台 CI** | 2026-12-17 | `v0.5.0` | `4205574` → `475ca16` | 新增 `policy.mbt`（`CheckPolicy`、契约拼写纠错、疑似分隔符错配检测、零宽/控制字符与首尾空白拦截、最低匹配数与比例门禁）；补充生态定位与 Roadmap；在 CI 中新增 `windows-latest` 矩阵与 `System32\tar.exe` 兼容修复。 |
 | **阶段 6：终审前对抗测试驱动的专项加固** | 2026-12-17 | `v0.6.0` | `d70ed0b` | 修复对抗实测暴露的 3 项 P0 与 2 项 P1 缺陷（标准化零匹配丢数、目录读取失败漏报、`diff` 别名歧义健全性、空巡检与 v2 历史报告绑定、CLI 缺参吞噬标志），覆盖率提升至 92.18%。 |
-| **阶段 7：轻量巡检、双向绑定、无损重排与文档同步** | 2026-12-18 | `v0.7.0` – `v0.7.2` | `5cc64ec` → `v0.7.2` | 新增 `bindings.mbt`（`PreparedContract::diff` / `diff --both`）、`reorder.mbt`（`CsvReorderer` 与位置参数无损列重排）与 `cmd/exportdrift/operations.mbt`（`scan --failures-only`）；修复首列规范名以 `U+FEFF` 开头复检丢字符问题，收敛文件发布为严格不覆盖的硬链接发布，覆盖率提升至 **92.88%**；`v0.7.1`–`v0.7.2` 补齐开发历程与 AI 协作可解释文档及一页式验收对照表并同步发布包清单。 |
+| **阶段 7：轻量巡检、双向绑定、无损重排与文档同步** | 2026-12-18 | `v0.7.0` – `v0.7.2` | `5cc64ec` → `f003679` | 新增 `bindings.mbt`（`PreparedContract::diff` / `diff --both`）、`reorder.mbt`（`CsvReorderer` 与位置参数无损列重排）与 `cmd/exportdrift/operations.mbt`（`scan --failures-only`）；修复首列规范名以 `U+FEFF` 开头复检丢字符问题，收敛文件发布为严格不覆盖的硬链接发布；`v0.7.1`–`v0.7.2` 补齐开发历程与 AI 协作可解释文档及一页式验收对照表并同步发布包清单。 |
+| **阶段 8：终审收口加固、综合示例与 CI 门禁** | 2026-12-21 | `v0.7.3` | `v0.7.3` | 为 `CsvStreamParser` / `CsvNormalizer` 补齐默认 64 KiB 表头 / 16 MiB 单记录上限与 `errdefer` + `closed` 防重入守卫；`parse_retry_report` 增加 `fail_on_empty` 校验；宿主 I/O 统一路径脱敏与 `EEXIST` 友好提示；`moon.mod` 声明 `supported_targets = "+js+wasm-gc"`；新增 `examples/workflow` 综合示例与 CI 90% 覆盖率门禁；校准全部文档、占比口径与 `scan`/`CsvReorderer` 基准数据。 |
 
 ---
 
@@ -109,18 +110,18 @@ ExportDrift 将“可解释性”落实在类型系统、算法确定性与可�
 
 ---
 
-## 5. 可复现验证与质量快照（基于 `v0.7.0` / `5cc64ec`）
+## 5. 可复现验证与质量快照（基于 `v0.7.3`）
 
 以下数据均可在仓库根目录按 README 构建命令直接复现：
 
-- **语言构成**：MoonBit 源码占比 **97.27%**（23 个 `.mbt` 文件，382,025 字节 / 11,963 行；辅助构建与验证脚本 5 个 `.mjs` 文件，10,737 字节 / 238 行），未修改语言统计规则。
+- **语言构成**：按 Git/LF 字节实测，MoonBit 源码占比 **97.25%**（24 个 `.mbt` 文件，395,901 字节 / 12,319 行；辅助构建与验证脚本 5 个 `.mjs` 文件，11,186 字节 / 238 行），未修改语言统计规则。
 - **双后端与端到端测试**：
-  - `moon test --target js --deny-warn`：**115 / 115 通过**
-  - `moon test --target wasm-gc --deny-warn`：**78 / 78 通过**
-  - `node scripts/smoke.mjs`（真实 CLI 子进程端到端）：**37 / 37 通过**
+  - `moon test --target js --deny-warn`：**119 / 119 通过**（另 `examples/workflow` **1 / 1**）
+  - `moon test --target wasm-gc --deny-warn`：**81 / 81 通过**（另 `examples/workflow` **1 / 1**）
+  - `node scripts/smoke.mjs`（真实 CLI 子进程端到端）：`cli_wbtest.mbt` **38 / 38 通过** + 3 项 Node.js 独立边界场景（无 `getBuiltinModule`、硬链接不可用不回退 `rename`、提前断开 `stdout`）
   - `node --test scripts/check-version.test.mjs`：**14 / 14 通过**
-- **代码覆盖率（`moon coverage report -f full_summary`）**：全仓 **92.88%（2310 / 2487）**，其中 `header.mbt` 100%、`bindings.mbt` 100%、`contract.mbt` 99.1%、`reorder.mbt` 98.1%、`diff.mbt` 97.1%、`check.mbt` 96.1%、`normalize.mbt` 94.1%、`batch.mbt` 91.6%、`cmd/exportdrift/main.mbt` 90.5%、`policy.mbt` 89.7%、`cmd/exportdrift/operations.mbt` 87.6%。
-- **大规模真实文件实测（详见 [docs/benchmarks.md](./benchmarks.md)）**：1,000,000 行复杂 CSV 流式标准化耗时 **721 ms**（1,387,157 行/秒，峰值 RSS **111.94 MiB**，全量重解析 100% 一致）；500 嵌套文件 `--strict` 批量巡检耗时 **301 ms**（1,663 文件/秒）。
+- **代码覆盖率（`moon coverage report -f full_summary`）**：全仓 **92.71%（2352 / 2537）**（CI 设 >= 90% 门槛门禁），其中 `header.mbt` 100%、`bindings.mbt` 100%、`contract.mbt` 99.1%、`reorder.mbt` 98.1%、`diff.mbt` 97.1%、`check.mbt` 96.1%、`normalize.mbt` 93.8%、`batch.mbt` 91.7%、`cmd/exportdrift/main.mbt` 90.5%、`policy.mbt` 89.7%、`cmd/exportdrift/io.mbt` 88.8%、`cmd/exportdrift/operations.mbt` 87.6%。
+- **大规模真实文件实测（详见 [docs/benchmarks.md](./benchmarks.md)）**：`scan --failures-only` 500 文件 **290.1 ms**（峰值 RSS **54.65 MiB**）；位置参数无损重排 1,000,000 行 **741.3 ms**（1,348,953 行/秒，峰值 RSS **116.67 MiB**）；加固上限后的 `normalize --out` 1,000,000 行 **772.0 ms**（1,295,375 行/秒，峰值 RSS **83.65 MiB**）。
 - **持续集成与发布包核验**：
-  - GitHub Actions 在 `ubuntu-latest` 与 `windows-latest` 双平台、Node.js 22 & 24 上执行编译器版本检查、格式检查、双后端构建/测试/示例运行及解包重验；
-  - Mooncakes 已连续发布至 `0.7.2`（文档、验收对照表与代码完全同步），并通过 `scripts/check-package.mjs` 逐字节核对打包清单。
+  - GitHub Actions 在 `ubuntu-latest` 与 `windows-latest` 双平台、Node.js 22 & 24 上执行编译器版本检查、格式检查、双后端构建/测试/覆盖率门槛（>= 90%）/双示例（`examples/batch` 与 `examples/workflow`）运行及解包重验；
+  - Mooncakes 已连续发布至 `0.7.3`（`supported_targets = "+js+wasm-gc"`，文档、验收对照表与代码完全同步），并通过 `scripts/check-package.mjs` 逐字节核对打包清单。

@@ -666,6 +666,7 @@ fn run_batch_with_cancel(
         contract,
         opts.policy,
         opts.policy.strict,
+        fail_on_empty=Some(opts.fail_on_empty || opts.policy.strict),
       )
       let pass_all : @drift.BatchFilter = {
         extensions: [],
@@ -1190,9 +1191,10 @@ fn usage() -> String {
     #|  exportdrift normalize <contract.json> <csv> --out <output.csv> [--extra keep|drop|reject] [--delimiter comma|semicolon|tab] [--default <col=val>] [--line-ending lf|crlf] [--bom] [--strict] [--allow-zero-matches|--no-zero-matches] [--min-matched <n>] [--min-match-ratio <0..1>] [--json]
     #|Notes: Pass `--option=<value>` for hyphen-prefixed option values, and `--` before hyphen-prefixed positional file names.
     #|For scan and positional normalize, prefix hyphen-leading paths with ./.
-    #|Positional normalize preserves extras and omits absent columns. --out fills absent optional columns.
-    #|diff --both checks binding preservation and exits 1 for backward incompatibility.
-    #|Exit codes: 0 compatible; 1 drift, failed/incomplete batch, or breaking/reviewed contract change; 2 invalid input, usage, I/O error, or cancelled.
+    #|Output files (--out and positional normalize) refuse to overwrite and require a filesystem supporting hard links.
+    #|Positional normalize preserves extras and omits absent columns (CRLF). --out fills absent optional columns (LF default, supports --strict/--json).
+    #|diff --both checks binding preservation and exits 1 only for backward incompatibility (forward-only exits 0).
+    #|Exit codes: 0 compatible (or empty scan); 1 drift, failed/incomplete batch, or breaking/reviewed contract change; 2 invalid input/usage, I/O or scan read/parse error, or cancelled.
   )
 }
 
@@ -1205,7 +1207,10 @@ fn run(args : Array[String]) -> Int32 raise {
       contract.is_empty() ||
       dir.is_empty()
     ) {
-    raise CliError("Invalid arguments.\n" + usage())
+    raise CliError(
+      "Invalid arguments for scan: expected non-empty contract and directory paths (prefix hyphen-leading paths with ./).\n" +
+      usage(),
+    )
   }
   match args[:] {
     ["snapshot", .. rest] => write_snapshot(parse_snapshot_args(rest))

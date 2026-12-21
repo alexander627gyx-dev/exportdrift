@@ -35,13 +35,19 @@ runs:
           moon test --target js --deny-warn
         else
           moon test --target js --deny-warn --enable-coverage
-          moon coverage report -f full_summary
+          report="$(moon coverage report -f full_summary)"
+          printf '%s\n' "$report"
+          node -e 'const s=process.argv[1]; const m=s.match(/(\d+)\s*\/\s*(\d+)/g); if(!m){console.error("Missing coverage totals");process.exit(1)} const last=m[m.length-1].match(/(\d+)\s*\/\s*(\d+)/); const pct=Number(last[1])/Number(last[2])*100; console.log("Coverage gate:",pct.toFixed(2)+"% (min 90.00%)"); if(pct<90){console.error("Coverage fell below 90%");process.exit(1)}' "$report"
         fi
-    - name: Run the batch import example (js & wasm-gc)
+    - name: Run the examples (js & wasm-gc)
       shell: bash
       run: |
         moon run --target js examples/batch
         moon run --target wasm-gc examples/batch
+        moon run --target js examples/workflow
+        moon run --target wasm-gc examples/workflow
+        moon test --target js examples/workflow --deny-warn
+        moon test --target wasm-gc examples/workflow --deny-warn
     - name: Test the built CLI
       shell: bash
       run: node scripts/smoke.mjs _build/js/debug/build/cmd/exportdrift/exportdrift.js

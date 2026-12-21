@@ -210,15 +210,33 @@ pub fn format_csv_record(
 }
 
 ///|
+/// Compute the UTF-8 encoded byte length of a single Unicode scalar value.
+fn utf8_char_bytes(ch : Char) -> Int32 {
+  let code = ch.to_int()
+  if code < 0x80 {
+    1
+  } else if code < 0x800 {
+    2
+  } else if code < 0x10000 {
+    3
+  } else {
+    4
+  }
+}
+
+///|
 /// Incremental RFC 4180 CSV record parser that retains only current-record state
 /// across arbitrary text chunks (handling BOM, CRLF split across chunks, multiline
 /// quoted fields, escaped quotes, empty fields, and exact line/column locations).
 struct CsvStreamParser {
   separator : Char
+  header_limit : Int32?
+  record_limit : Int32?
   mut state : FieldState
   mut pending_cr : Bool
   mut quoted_cr : Bool
   mut saw_first_char : Bool
+  mut current_record_bytes : Int32
   mut field_buf : StringBuilder
   mut fields : Array[String]
   mut has_record_data : Bool
@@ -229,13 +247,20 @@ struct CsvStreamParser {
 }
 
 ///|
-pub fn CsvStreamParser::new(delimiter : Delimiter) -> CsvStreamParser {
+pub fn CsvStreamParser::new(
+  delimiter : Delimiter,
+  header_limit~ : Int32? = None,
+  record_limit~ : Int32? = None,
+) -> CsvStreamParser {
   {
     separator: delimiter.character(),
+    header_limit,
+    record_limit,
     state: Start,
     pending_cr: false,
     quoted_cr: false,
     saw_first_char: false,
+    current_record_bytes: 0,
     field_buf: StringBuilder(),
     fields: [],
     has_record_data: false,
@@ -243,6 +268,35 @@ pub fn CsvStreamParser::new(delimiter : Delimiter) -> CsvStreamParser {
     record_start_line: 1,
     line: 1,
     col: 0,
+  }
+}
+
+///|
+fn CsvStreamParser::charge_bytes(
+  self : CsvStreamParser,
+  ch : Char,
+) -> Unit raise NormalizeError {
+  if self.header_limit is None && self.record_limit is None {
+    return
+  }
+  self.current_record_bytes += utf8_char_bytes(ch)
+  if self.record_number == 1 &&
+    self.header_limit is Some(limit) &&
+    self.current_record_bytes > limit {
+    raise SyntaxError(
+      1,
+      self.record_start_line,
+      self.col + 1,
+      "CSV header exceeds \{limit} bytes",
+    )
+  }
+  if self.record_limit is Some(limit) && self.current_record_bytes > limit {
+    raise SyntaxError(
+      self.record_number,
+      self.record_start_line,
+      self.col + 1,
+      "CSV record exceeds \{limit} bytes",
+    )
   }
 }
 
@@ -268,6 +322,7 @@ pub fn CsvStreamParser::feed(
     if !self.saw_first_char {
       self.saw_first_char = true
       if ch == '\u{feff}' {
+        self.charge_bytes(ch)
         continue
       }
     }
@@ -281,6 +336,7 @@ pub fn CsvStreamParser::feed(
     }
 
     if self.state is Quoted {
+      self.charge_bytes(ch)
       if ch == '"' {
         self.quoted_cr = false
         self.col += 1
@@ -320,6 +376,7 @@ pub fn CsvStreamParser::feed(
         self.record_number += 1
         self.line += 1
         self.col = 0
+        self.current_record_bytes = 0
         self.record_start_line = self.line
         if ch == '\r' {
           self.pending_cr = true
@@ -338,6 +395,7 @@ pub fn CsvStreamParser::feed(
       self.record_number += 1
       self.line += 1
       self.col = 0
+      self.current_record_bytes = 0
       self.record_start_line = self.line
       if ch == '\r' {
         self.pending_cr = true
@@ -346,6 +404,7 @@ pub fn CsvStreamParser::feed(
       continue
     }
 
+    self.charge_bytes(ch)
     self.col += 1
     if !self.has_record_data {
       self.has_record_data = true
@@ -431,6 +490,7 @@ struct CsvNormalizer {
   out_delimiter : Delimiter
   parser : CsvStreamParser
   mut initialized : Bool
+  mut closed : Bool
   mut input_columns : Int32
   mut plan : Array[ColumnPlanSource]
   mut output_headers : Array[String]
@@ -449,9 +509,17 @@ pub fn CsvNormalizer::new(
   prepared : PreparedContract,
   options~ : NormalizeOptions = NormalizeOptions::default(),
   policy~ : CheckPolicy = CheckPolicy::normalize_default(),
+  header_limit~ : Int32? = Some(65536),
+  record_limit~ : Int32? = Some(16 * 1024 * 1024),
 ) -> CsvNormalizer raise NormalizeError {
   policy.validate() catch {
     InvalidPolicy(msg) => raise InvalidPolicyOption(msg)
+  }
+  if header_limit is Some(limit) && limit <= 0 {
+    raise InvalidPolicyOption("header_limit must be positive")
+  }
+  if record_limit is Some(limit) && limit <= 0 {
+    raise InvalidPolicyOption("record_limit must be positive")
   }
   // Validate that every configured default refers to a declared contract column.
   let declared : Map[String, Bool] = Map([])
@@ -472,8 +540,13 @@ pub fn CsvNormalizer::new(
     options,
     policy,
     out_delimiter,
-    parser: CsvStreamParser::new(prepared.separator()),
+    parser: CsvStreamParser::new(
+      prepared.separator(),
+      header_limit~,
+      record_limit~,
+    ),
     initialized: false,
+    closed: false,
     input_columns: 0,
     plan: [],
     output_headers: [],
@@ -515,11 +588,18 @@ pub fn CsvNormalizer::feed(
   on_output : (String) -> Unit,
   cancel~ : CancellationToken = CancellationToken::new(),
 ) -> Unit raise NormalizeError {
+  if self.closed {
+    raise InvalidPolicyOption("normalizer is closed")
+  }
   if cancel.is_cancelled() {
+    self.closed = true
     raise Cancelled(self.data_rows)
   }
   let eol = self.options.line_ending.as_str()
   let out_delim = self.out_delimiter
+  errdefer {
+    self.closed = true
+  }
   self.parser.feed(chunk, eof~, (record_no, start_line, fields) => {
     if cancel.is_cancelled() {
       raise Cancelled(self.data_rows)
@@ -650,6 +730,7 @@ pub fn CsvNormalizer::feed(
     }
   })
   if eof {
+    self.closed = true
     self.flush_if_needed(true, on_output)
   } else {
     self.flush_if_needed(false, on_output)

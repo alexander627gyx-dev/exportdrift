@@ -25,6 +25,7 @@ const expected = new Set([
   'examples/payments-baseline.csv', 'examples/payments-broken.csv',
   'examples/payments-contract.json', 'examples/payments-renamed.csv',
   'examples/batch/main.mbt', 'examples/batch/moon.pkg', 'examples/batch/pkg.generated.mbti',
+  'examples/workflow/main.mbt', 'examples/workflow/moon.pkg', 'examples/workflow/pkg.generated.mbti',
   'scripts/check-package.mjs', 'scripts/check-version.mjs', 'scripts/compiler.mjs',
   'scripts/check-version.test.mjs', 'scripts/smoke.mjs',
 ]);
@@ -93,6 +94,10 @@ try {
   run('moon', ['test', '--target', 'wasm-gc', '--deny-warn']);
   run('moon', ['run', '--target', 'js', 'examples/batch']);
   run('moon', ['run', '--target', 'wasm-gc', 'examples/batch']);
+  run('moon', ['run', '--target', 'js', 'examples/workflow']);
+  run('moon', ['run', '--target', 'wasm-gc', 'examples/workflow']);
+  run('moon', ['test', '--target', 'js', 'examples/workflow', '--deny-warn']);
+  run('moon', ['test', '--target', 'wasm-gc', 'examples/workflow', '--deny-warn']);
   run(process.execPath, ['scripts/smoke.mjs', '_build/js/debug/build/cmd/exportdrift/exportdrift.js']);
   console.log('Extracted Mooncakes archive passed the build and CLI checks.');
 } finally {

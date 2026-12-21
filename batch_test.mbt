@@ -444,3 +444,37 @@ test "parse_retry_report validates structural integrity, path safety, and metada
   assert_eq(@exportdrift.BatchStatus::ParseError.label(), "parse_error")
   assert_eq(@exportdrift.BatchStatus::ReadError.label(), "read_error")
 }
+
+///|
+test "parse_retry_report rejects changed fail_on_empty setting" {
+  let schema =
+    #|{"version":1,"delimiter":"comma","allow_extra":false,"enforce_order":true,
+    #| "columns":[{"name":"id","aliases":[],"required":true}]}
+  let prepared = @exportdrift.PreparedContract::parse(schema)
+  let report = prepared.check_batch_with_options(
+    ["bad.csv"],
+    _ => Header(["wrong"]),
+    options={ fail_on_empty: true, mode: "full", },
+  )
+  let raw = report.to_json().stringify()
+  let ok_plan = @exportdrift.parse_retry_report(
+    raw,
+    prepared,
+    current_fail_on_empty=Some(true),
+  )
+  assert_eq(ok_plan.failed_files, ["bad.csv"])
+  let mismatch = Ok(
+    @exportdrift.parse_retry_report(
+      raw,
+      prepared,
+      current_fail_on_empty=Some(false),
+    ),
+  ) catch {
+    e => Err(e)
+  }
+  match mismatch {
+    Err(@exportdrift.InvalidRetryReport(msg)) =>
+      assert_true(msg.contains("fail_on_empty"))
+    _ => fail("expected InvalidRetryReport for fail_on_empty mismatch")
+  }
+}

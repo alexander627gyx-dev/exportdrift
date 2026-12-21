@@ -411,6 +411,7 @@ pub fn parse_retry_report(
   report_json : String,
   current_contract : PreparedContract,
   current_policy~ : CheckPolicy? = None,
+  current_fail_on_empty~ : Bool? = None,
   strict_binding~ : Bool = false,
 ) -> RetryPlan raise RetryReportError {
   let content = if report_json.has_prefix("\u{feff}") {
@@ -654,6 +655,12 @@ pub fn parse_retry_report(
     if current_policy is Some(pol) && meta.policy != pol {
       raise InvalidRetryReport(
         "check policy changed since historical batch report; run a full batch inspection instead",
+      )
+    }
+    if current_fail_on_empty is Some(expected_fail_on_empty) &&
+      meta.fail_on_empty != expected_fail_on_empty {
+      raise InvalidRetryReport(
+        "fail_on_empty setting changed since historical batch report; run a full batch inspection instead",
       )
     }
   }

@@ -436,6 +436,19 @@ extern "js" fn node_write_new_file(path : String, text : String) -> String =
   #|   const fs = process.getBuiltinModule("node:fs");
   #|   const path = process.getBuiltinModule("node:path");
   #|   let stagePath = "";
+  #|   const sanitize = (msg) => {
+  #|     let out = String(msg).replace(/[\u0000-\u001f]/g, ch => JSON.stringify(ch).slice(1, -1));
+  #|     for (const [val, label] of [[stagePath, "<stage>"], [targetPath, "<target>"]]) {
+  #|       if (val && val.length > 0) {
+  #|         out = out.split(val).join(label);
+  #|         const fwd = val.replace(/\\/g, "/");
+  #|         if (fwd !== val) out = out.split(fwd).join(label);
+  #|       }
+  #|     }
+  #|     out = out.replace(/[A-Za-z]:[\\/]+Users[\\/]+[^\\/'"\s]+/g, "<home>");
+  #|     out = out.replace(/\/(?:Users|home)\/[^/'"\s]+/g, "<home>");
+  #|     return out;
+  #|   };
   #|   try {
   #|     if (fs.lstatSync(targetPath, {throwIfNoEntry:false})) {
   #|       return "target file already exists (refusing to overwrite)";
@@ -462,8 +475,10 @@ extern "js" fn node_write_new_file(path : String, text : String) -> String =
   #|     fs.linkSync(stagePath, targetPath);
   #|     return "";
   #|   } catch (error) {
-  #|     const message = String(error.message).replace(/[\u0000-\u001f]/g, ch => JSON.stringify(ch).slice(1, -1));
-  #|     return message;
+  #|     if (error && error.code === "EEXIST") {
+  #|       return "target file already exists (refusing to overwrite)";
+  #|     }
+  #|     return sanitize(error && error.message ? error.message : String(error));
   #|   } finally {
   #|     if (stagePath) {
   #|       try { fs.unlinkSync(stagePath); } catch {}
@@ -476,26 +491,36 @@ extern "js" fn node_read_utf8_limited(
   path : String,
   max_bytes : Int32,
 ) -> IoResult =
-  #| (path, maxBytes) => {
+  #| (filePath, maxBytes) => {
+  #|   const sanitize = (msg) => {
+  #|     let out = String(msg).replace(/[\u0000-\u001f]/g, ch => JSON.stringify(ch).slice(1, -1));
+  #|     if (filePath && filePath.length > 0) {
+  #|       out = out.split(filePath).join("<path>");
+  #|       const fwd = filePath.replace(/\\/g, "/");
+  #|       if (fwd !== filePath) out = out.split(fwd).join("<path>");
+  #|     }
+  #|     out = out.replace(/[A-Za-z]:[\\/]+Users[\\/]+[^\\/'"\s]+/g, "<home>");
+  #|     out = out.replace(/\/(?:Users|home)\/[^/'"\s]+/g, "<home>");
+  #|     return out;
+  #|   };
   #|   try {
   #|     if (typeof process.getBuiltinModule !== "function") {
   #|       throw Error("ExportDrift requires Node.js 22.4 or newer");
   #|     }
   #|     const fs = process.getBuiltinModule("node:fs");
-  #|     const stat = fs.statSync(path);
+  #|     const stat = fs.statSync(filePath);
   #|     if (!stat.isFile()) throw Error("expected a regular file");
   #|     if (stat.size > maxBytes) {
   #|       return { text: "", eof: false, error: "" };
   #|     }
-  #|     const data = fs.readFileSync(path);
+  #|     const data = fs.readFileSync(filePath);
   #|     if (data.length > maxBytes) {
   #|       return { text: "", eof: false, error: "" };
   #|     }
   #|     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data);
   #|     return { text, eof: true, error: "" };
   #|   } catch (error) {
-  #|     const message = String(error.message).replace(/[\u0000-\u001f]/g, ch => JSON.stringify(ch).slice(1, -1));
-  #|     return { text: "", eof: false, error: message };
+  #|     return { text: "", eof: false, error: sanitize(error && error.message ? error.message : String(error)) };
   #|   }
   #| }
 
@@ -523,6 +548,17 @@ priv struct DirScanResult {
 ///|
 extern "js" fn node_verify_directory(root : String) -> String =
   #| (root) => {
+  #|   const sanitize = (msg) => {
+  #|     let out = String(msg).replace(/[\u0000-\u001f]/g, ch => JSON.stringify(ch).slice(1, -1));
+  #|     if (root && root.length > 0) {
+  #|       out = out.split(root).join("<root>");
+  #|       const fwd = root.replace(/\\/g, "/");
+  #|       if (fwd !== root) out = out.split(fwd).join("<root>");
+  #|     }
+  #|     out = out.replace(/[A-Za-z]:[\\/]+Users[\\/]+[^\\/'"\s]+/g, "<home>");
+  #|     out = out.replace(/\/(?:Users|home)\/[^/'"\s]+/g, "<home>");
+  #|     return out;
+  #|   };
   #|   try {
   #|     if (typeof process.getBuiltinModule !== "function") {
   #|       throw Error("ExportDrift requires Node.js 22.4 or newer");
@@ -533,7 +569,7 @@ extern "js" fn node_verify_directory(root : String) -> String =
   #|     return "";
   #|   } catch (error) {
   #|     const code = error && error.code ? error.code : "";
-  #|     const msg = String(error.message).replace(/[\u0000-\u001f]/g, ch => JSON.stringify(ch).slice(1, -1));
+  #|     const msg = sanitize(error && error.message ? error.message : String(error));
   #|     if (code === "EACCES" || code === "EPERM") {
   #|       return "EACCES:" + msg;
   #|     }
@@ -587,6 +623,7 @@ fn read_retry_plan(
   contract : @drift.PreparedContract,
   policy : @drift.CheckPolicy,
   strict_binding : Bool,
+  fail_on_empty~ : Bool? = None,
 ) -> @drift.RetryPlan raise CliError {
   let label = Json(path).stringify()
   let max_mib = 16
@@ -600,6 +637,7 @@ fn read_retry_plan(
     res.text(),
     contract,
     current_policy=Some(policy),
+    current_fail_on_empty=fail_on_empty,
     strict_binding~,
   ) catch {
     @drift.InvalidRetryReport(msg) =>
@@ -615,10 +653,22 @@ extern "js" fn node_stream_normalize(
   feed_chunk : (String, Bool, (String) -> String) -> String,
 ) -> String =
   #| (inputPath, outputPath, isCancelled, feedChunk) => {
-  #|   const sanitize = (msg) => String(msg).replace(/[\u0000-\u001f]/g, ch => JSON.stringify(ch).slice(1, -1));
   #|   let inFd = -1;
   #|   let outFd = -1;
   #|   let stagePath = "";
+  #|   const sanitize = (msg) => {
+  #|     let out = String(msg).replace(/[\u0000-\u001f]/g, ch => JSON.stringify(ch).slice(1, -1));
+  #|     for (const [val, label] of [[stagePath, "<stage>"], [inputPath, "<input>"], [outputPath, "<output>"]]) {
+  #|       if (val && val.length > 0) {
+  #|         out = out.split(val).join(label);
+  #|         const fwd = val.replace(/\\/g, "/");
+  #|         if (fwd !== val) out = out.split(fwd).join(label);
+  #|       }
+  #|     }
+  #|     out = out.replace(/[A-Za-z]:[\\/]+Users[\\/]+[^\\/'"\s]+/g, "<home>");
+  #|     out = out.replace(/\/(?:Users|home)\/[^/'"\s]+/g, "<home>");
+  #|     return out;
+  #|   };
   #|   try {
   #|     if (typeof process.getBuiltinModule !== "function") {
   #|       throw Error("ExportDrift requires Node.js 22.4 or newer");
@@ -701,7 +751,10 @@ extern "js" fn node_stream_normalize(
   #|     fs.linkSync(stagePath, outputPath);
   #|     return "";
   #|   } catch (error) {
-  #|     return "IO:" + sanitize(error.message);
+  #|     if (error && error.code === "EEXIST") {
+  #|       return "IO:Output " + JSON.stringify(outputPath) + ": target file already exists (refusing to overwrite)";
+  #|     }
+  #|     return "IO:" + sanitize(error && error.message ? error.message : String(error));
   #|   } finally {
   #|     const fs = typeof process.getBuiltinModule === "function" ? process.getBuiltinModule("node:fs") : null;
   #|     if (fs) {

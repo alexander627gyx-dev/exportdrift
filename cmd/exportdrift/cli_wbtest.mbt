@@ -2164,3 +2164,22 @@ test "normalize blocks malformed records and ambiguous headers without creating 
   ignore(command(["normalize", payments, bytes, destination], 2))
   assert_true(fixture_contents(destination) is None)
 }
+
+///|
+test "normalize --out enforces record limit and usage documents dual-track semantics" {
+  let help = command(["--help"], 0).stdout
+  assert_true(help.contains("hard links"))
+  assert_true(help.contains("forward-only exits 0"))
+  assert_true(help.contains("scan read/parse error"))
+  let bad_scan = command(["scan", "-c.json", "examples"], 2)
+  assert_true(bad_scan.stderr.contains("Invalid arguments for scan"))
+  let destination = workspace + "/out-limit.csv"
+  let huge = temporary_file(
+    "big-body-out.csv",
+    b"transaction_id,amount,settled_at\n" +
+    Bytes::make(16 * 1024 * 1024 + 1, 0x31),
+  )
+  let failed = command(["normalize", payments, huge, "--out", destination], 2)
+  assert_true(failed.stderr.contains("exceeds 16777216 bytes"))
+  assert_true(fixture_contents(destination) is None)
+}

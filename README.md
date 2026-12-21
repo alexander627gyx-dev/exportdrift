@@ -23,6 +23,13 @@ ambiguous: skip ambiguous_column
 missing: skip missing_required
 ```
 
+另提供覆盖后期核心能力的 [综合工作流示例](examples/workflow/main.mbt)（严格策略校验、`check_batch_with_policy` 失败隔离、`diff_contract_json` + `old.diff(newer)` 双向绑定、`normalize_csv` 默认值与分隔符转换、`reorder_csv` 无损重排）：
+
+```sh
+moon run --target js examples/workflow
+moon run --target wasm-gc examples/workflow
+```
+
 ## 构建和测试
 
 在仓库根目录运行以下命令。最后一条命令还会启动实际 CLI 子进程，检查退出码、标准输出、标准错误和输出管道断开的行为。
@@ -56,8 +63,10 @@ moon run --target js cmd/exportdrift -- check examples/payments-contract.json ex
 moon run --target js cmd/exportdrift -- check examples/payments-contract.json examples/payments-broken.csv
 moon run --target js cmd/exportdrift -- batch examples/payments-contract.json examples --exclude-name "*broken*" --json
 moon run --target js cmd/exportdrift -- diff examples/payments-contract.json examples/payments-contract.json --json
-moon run --target js cmd/exportdrift -- normalize examples/payments-contract.json examples/payments-renamed.csv --out normalized.csv --delimiter semicolon --default note=N/A --json
+moon run --target js cmd/exportdrift -- normalize examples/payments-contract.json examples/payments-renamed.csv --out /tmp/normalized.csv --delimiter semicolon --default note=N/A --json
 ```
+
+> 提示：上面 `--out` 示例使用临时路径以避免弄脏仓库工作区；Windows PowerShell 可替换为 `"$env:TEMP\normalized.csv"`，验证后删除即可。
 
 | 命令 | 预期结果 |
 | --- | --- |
@@ -94,6 +103,16 @@ pay-001,42.50,2026-12-01,CNY
 
 对于 `scan` 和位置参数重排，以连字符开头的路径请加 `./` 前缀。报告和 CSV 输出均须使用新路径，输出目录所在文件系统须支持硬链接。若校验或写入失败，程序会清理暂存文件。
 
+#### 三组易混模式速查
+
+| 对比维度 | 完整/策略版 | 轻量/无损版 |
+| --- | --- | --- |
+| 目录巡检 | `batch`（筛选、`--strict`、`--fail-on-empty`、`--retry-from`、跟随文件符号链接，失败/扫描错误/空目录拦截退出 `1`） | `scan`（轻量汇总、`--failures-only`、跳过所有符号链接，读取/解析错误退出 `2`，空目录退出 `0`） |
+| 契约差异 | `diff`（单向 `existing`/`downstream` 分级、`FieldRenamed`、`--fail-on-review`） | `diff --both`（双向绑定检查，仅向后不兼容退出 `1`，仅向前不兼容退出 `0`） |
+| 列标准化 | `normalize --out`（默认 `LF` + 丢弃额外列、默认值填充、分隔符转换、`--strict`/`--json`） | `normalize <c> <in> <out>`（固定 `CRLF` + 保留额外列、不填充缺席可选列、无 `--json`） |
+
+> 两种目录巡检均跳过目录符号链接以避免循环遍历。
+
 MoonBit 库中可调用 `old.diff(newer)` 获取 `BindingDiff`，两个参数均为 `PreparedContract`。使用 `prepared.reorder_csv(csv)` 重排字符串，或为每份文件创建 `prepared.reorderer(header_limit=65536, record_limit=16777216)`，逐块调用 `feed(chunk)`，最后调用 `feed("", eof=true)`。每次返回完整记录，发生 `ReorderError` 时应丢弃该文件之前返回的所有片段。
 
 ### 批量巡检参数（`batch`）
@@ -112,7 +131,7 @@ exportdrift batch <contract.json> <dir> \
 - `--fail-on-empty`：筛选结果为 0 个文件时返回退出码 `1` 并标记 `empty_failed: true`（开启 `--strict` 时自动启用）。报告中通过 `empty_reason` 明确区分 `empty_directory`、`no_matching_files`、`all_filtered_out` 与 `scan_failed`。
 - **目录读取失败隔离（0.6.0 加固）**：根目录或子目录读取失败（如权限不足、扫描中途目录被删除）会作为 `scan_errors`（相对路径与脱敏错误，不含本机绝对路径）正式纳入报告，且不会被任何筛选规则静默丢弃；其余可访问兄弟目录继续巡检。只要存在目录扫描失败，`summary.scan_complete` 与 `summary.complete` 均为 `false`，退出码为 `1`，禁止误报全部通过。
 - `--retry-from <report.json>`：读取上一次保存的批量 JSON 报告（v2，兼容旧版 v1），校验报告完整性、计数一致性、相对路径安全性（拒绝绝对路径与 `..` 越界）、契约指纹（`contract_fingerprint`）与检查策略绑定，仅重检失败文件并重扫失败目录；不可与显式筛选参数混用，且不会将失败子集复检通过误报为全目录通过。严格模式下拒绝缺少指纹绑定的旧版 v1 报告。
-- `--out <file>`：任务未被取消时，经同目录临时文件暂存并原子发布到目标路径；默认禁止覆盖已有文件。被取消（退出码 `2`）时绝不发布部分报告。
+- `--out <file>`：任务未被取消时，经同目录临时文件暂存并硬链接原子发布到目标路径（输出目录所在文件系统须支持硬链接）；默认禁止覆盖已有文件。被取消（退出码 `2`）时绝不发布部分报告。
 - `--progress`：将逐文件巡检进度写入标准错误流，不影响标准输出 JSON。
 
 ### 契约差异与兼容性分析（`diff`，0.3.0 新增，0.6.0 健全性加固）
@@ -126,7 +145,7 @@ exportdrift diff <old-contract.json> <new-contract.json> \
 - `--direction downstream`：校验**按新契约生成的新导出文件**是否兼容仍使用旧契约的下游消费者。
 - **兼容性健全性保障（0.6.0 加固）**：当旧契约允许额外列（`allow_extra: true`）时，新增别名、引入全新规范名重命名或新增含别名/受顺序约束的可选列均可能与历史额外列产生 `ambiguous_column` 或 `order_changed` 冲突，因此判定为 `ManualReview`（不再误判 `Compatible`）；当 `allow_extra: false` 且数学上可证明不破坏已有输入时继续保持 `Compatible`。
 - `--fail-on-review`：当存在需要人工确认的变更（如 `allow_extra=true` 下新增别名、不确定重命名候选 `rename_candidate` 或允许额外列时的字段删除）时返回退出码 `1`，用于更严格的 CI 门禁。
-- `--out <file>`：以安全暂存方式将完整差异报告写出到新文件（拒绝覆盖已有文件）。
+- `--out <file>`：以安全暂存方式（硬链接原子发布）将完整差异报告写出到新文件（拒绝覆盖已有文件，输出目录须支持硬链接）。
 
 ### 流式 CSV 标准化输出（`normalize --out`）
 
@@ -139,7 +158,7 @@ exportdrift normalize <contract.json> <input.csv> --out <output.csv> \
 ```
 
 - **默认零匹配数据保护（0.6.0 加固）**：`normalize` 默认启用 `CheckPolicy::normalize_default()`（`allow_zero_matches: false`）。即使契约所有字段均为可选且 `allow_extra: true`，当输入 CSV 零规范列匹配时也会默认拒绝发布（退出码 `1`，不创建输出文件，不触碰源文件与已有目标文件），防止所有原始数据列被静默丢弃。`--default` 填充列不会掩盖零匹配，也不计入 `--min-matched` / `--min-match-ratio`。如确需零匹配转换，可显式传入 `--allow-zero-matches`，输出结果中会附带明确的数据丢失风险告警（JSON `warnings` 数组与文本 `WARNING:` 行）。
-- `--out <output.csv>`：使用填充或转换选项时必填的目标文件。默认**禁止覆盖已有文件**，先流式写入同目录独占暂存文件并 `fsync`，全部校验无误后再原子发布。任何读取错误、行宽不匹配、契约不兼容或取消都会自动删除暂存文件且不损坏源文件。
+- `--out <output.csv>`：使用填充或转换选项时必填的目标文件。默认**禁止覆盖已有文件**，先流式写入同目录独占暂存文件并 `fsync`，全部校验无误后再经硬链接原子发布（输出目录须支持硬链接）。任何读取错误、行宽不匹配、契约不兼容或取消都会自动删除暂存文件且不损坏源文件。
 - `--extra keep|drop|reject`：额外列处理策略（默认 `drop` 丢弃额外列；`keep` 追加在规范列之后；`reject` 拒绝任何额外列并返回退出码 `1`）。
 - `--delimiter comma|semicolon|tab`：转换输出分隔符（默认沿用契约分隔符）。
 - `--default <column=value>`：为缺失可选字段指定填充值（不同列名可重复；同一列名重复或未声明列名均返回退出码 `2`）。
@@ -168,9 +187,9 @@ exportdrift check <contract.json> <csv> --strict --min-matched 2 --min-match-rat
 
 ### 退出码约定
 
-- `0`：单文件 `check` 兼容、`batch` 完整通过（无失败文件、无目录扫描错误、无空任务拦截）、`normalize` 校验并原子发布成功，或 `diff` 无破坏性变更（且在启用 `--fail-on-review` 时无人工确认项）。
-- `1`：存在契约漂移（`check` / `normalize` 零匹配或 `--extra reject`）、`batch` 存在失败文件/目录扫描不完整/空任务失败，或 `diff` 检测到破坏性变更（或 `--fail-on-review` 检测到需人工确认变更）。
-- `2`：参数无效/重复/冲突、契约或输入无效、无效或失配的重试报告、读写失败、`--out` 目标已存在，或批次/标准化任务被取消（不会误报通过，也不会发布不完整输出）。
+- `0`：单文件 `check` 兼容、`batch` 完整通过（无失败文件、无目录扫描错误、无空任务拦截）、`scan` 无错误无漂移（含空目录）、`normalize` 校验并原子发布成功、`diff` 无破坏性变更（且在启用 `--fail-on-review` 时无人工确认项），或 `diff --both` 无向后不兼容（仅向前不兼容也返回 `0`）。
+- `1`：存在契约漂移（`check` / `scan` 仅有漂移 / `normalize` 零匹配或 `--extra reject`）、`batch` 存在失败文件/目录扫描不完整/空任务失败，或 `diff` 检测到破坏性变更（或 `--fail-on-review` 检测到需人工确认变更）。
+- `2`：参数无效/重复/冲突、契约或输入无效、无效或失配的重试报告、`scan` 出现读取或解析错误、读写失败、`--out` 目标已存在，或批次/标准化任务被取消（不会误报通过，也不会发布不完整输出）。
 
 退出码为 `2` 时，诊断写入标准错误，输入文件错误会标明文件类型和路径。JSON 报告的位置从 0 开始，终端显示从 1 开始。下游应仅在 `compatible` 为 `true`（或批量结果 `status` 为 `Compatible`）时使用映射。
 
@@ -199,7 +218,7 @@ exportdrift check <contract.json> <csv> --strict --min-matched 2 --min-match-rat
 在调用方的 MoonBit 项目根目录安装：
 
 ```sh
-moon add alexander627gyx-dev/exportdrift@0.7.2
+moon add alexander627gyx-dev/exportdrift@0.7.3
 ```
 
 在调用方的 `moon.pkg` 中导入：
@@ -342,8 +361,10 @@ ExportDrift 的定位非常明确：**专注定期 CSV 导入前的表头契约�
 
 - 仅支持契约版本 `1` 与三种显式分隔符（`comma`、`semicolon`、`tab`）。
 - 仅支持 UTF-8 编码文本（可选文件开头单个 UTF-8 BOM）；非 UTF-8 编码会被报告为读取错误。
-- `check` / `batch` / `snapshot` 读取单个表头的字节上限为 64 KiB，契约 JSON 上限为 4 MiB；`normalize` 通过 64 KiB 流式读写支持远大于内存的 CSV 文件，但单条逻辑记录本身仍需能放入内存。
-- CLI 依赖 Node.js 22.4+（使用 `process.getBuiltinModule`）；核心库（表头解析、契约校验、批量引擎、契约差异、流式标准化与严格策略）纯 MoonBit 实现，原生兼容 JavaScript 与 Wasm GC 双后端。
+- `check` / `batch` / `scan` / `snapshot` 读取单个表头的字节上限为 64 KiB，契约 JSON 上限为 4 MiB；`normalize` 通过 64 KiB 流式读写支持远大于内存的 CSV 文件，并默认限制输入表头 64 KiB、单条逻辑记录 16 MiB（`CsvNormalizer::new` 与 `PreparedContract::reorderer` 均支持自定义上限）。
+- 所有文件写出（`batch --out`、`diff --out`、`normalize --out` 与位置参数 `normalize`）统一采用不覆盖已有目标的硬链接原子发布；在 exFAT、FAT32 或部分不支持硬链接的网络文件系统上会直接报错并清理暂存文件，不回退到可能产生并发覆盖风险的 `rename`。
+- `batch` 与 `scan` 均跳过目录符号链接以避免循环遍历；`batch` 跟随文件符号链接而 `scan` 跳过文件符号链接。
+- CLI 依赖 Node.js 22.4+（使用 `process.getBuiltinModule`）；核心库（表头解析、契约校验、批量引擎、契约差异、双向绑定、流式标准化、无损列重排与严格策略）纯 MoonBit 实现，并在 `moon.mod` 中显式声明 `supported_targets = "+js+wasm-gc"`。
 
 ## Roadmap
 
@@ -358,7 +379,7 @@ ExportDrift 的定位非常明确：**专注定期 CSV 导入前的表头契约�
 
 ## 开发历程与 AI 协作透明说明
 
-ExportDrift 自 2026-12-04 立项演进至 `v0.7.2`（35 个有效提交、15 个 Mooncakes 发布版本）。项目在开发过程中使用 AI 编程助手辅助实现、重构与边界测试扩展，需求边界、契约与兼容性语义、对抗缺陷复现以及每次发布的最终验收均由人工主导并负责；核心逻辑全部采用强类型、确定性的纯 MoonBit 实现（MoonBit 占比 97.27%），并通过 704 组双方向穷举健全性属性测试、双后端测试（JS 115 项 / Wasm GC 78 项 / CLI 子进程冒烟 37 项）、92.88% 覆盖率、百万行流式重解析验证与 Ubuntu/Windows 双平台 CI 保障结果可解释、可复现。完整的阶段演进、人机分工与 9 项真实踩坑修复复盘见 [docs/development-history.md](docs/development-history.md)，一页式终审验收与一键复现索引见 [docs/acceptance.md](docs/acceptance.md)。
+ExportDrift 自 2026-12-04 立项演进至 `v0.7.3`（36 个有效提交、16 个 Mooncakes 发布版本）。项目在开发过程中使用 AI 编程助手辅助实现、重构与边界测试扩展，需求边界、契约与兼容性语义、对抗缺陷复现以及每次发布的最终验收均由人工主导并负责；核心逻辑全部采用强类型、确定性的纯 MoonBit 实现（按 LF 字节统计 MoonBit 占比 97.25%，24 个 `.mbt` 文件），并通过 704 组双方向穷举健全性属性测试、双后端测试（JS 119 项 / Wasm GC 81 项 / 独立示例 `examples/workflow` 1 项 / `cli_wbtest` 子进程测试 38 项 + `smoke.mjs` 3 项 Node.js 环境检查）、92.71% 覆盖率（CI 设 >= 90% 门槛）、百万行流式重解析验证与 Ubuntu/Windows 双平台 CI 保障结果可解释、可复现。完整的阶段演进、人机分工与真实踩坑修复复盘见 [docs/development-history.md](docs/development-history.md)，一页式终审验收与一键复现索引见 [docs/acceptance.md](docs/acceptance.md)。
 
 ## 验证和发布
 

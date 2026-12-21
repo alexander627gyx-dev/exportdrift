@@ -48,3 +48,18 @@
 | `batch --strict --json`（10 分片混合正常/缺列/坏引号/坏 UTF-8） | 500 文件 | 490 兼容 + 10 异常 | 301 ms | 1,663 files/s | 62.10 MiB | 退出码 1，`scan_errors=0, complete=true` |
 
 - **结论**：0.6.0 新增校验与报告绑定机制未引入任何可观测的性能或峰值内存退化；所有临时目录与大文件样本在验证结束后已立即彻底清理。
+
+## 0.7.3 补充实测：`scan`、`CsvReorderer` 与加固后 `normalize --out`
+
+在为 `CsvNormalizer` 补充表头/记录字节上限计费与 `closed` 守卫后，于同一台机器（`moonc v1.0.0-rc1+3c0520448`、`Node.js v24.21.0`、`moon build --target js --release --deny-warn`）实测补齐了 `scan` 与位置参数无损重排（`CsvReorderer`）基线，并复核了 `normalize --out` 吞吐与内存：
+
+| 场景 | 规模 | 输入 / 输出大小 | 端到端耗时 | 吞吐量 | 峰值 RSS | 一致性核对 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `scan --failures-only --json`（10 目录混合） | 500 文件 | 490 兼容 + 5 漂移 + 5 损坏 | 290.1 ms | 1,723 files/s | 54.65 MiB | 退出码 `2`，仅列出 10 条异常 |
+| `batch --strict --json`（同上 500 文件） | 500 文件 | 490 兼容 + 5 漂移 + 5 损坏 | 311.2 ms | 1,607 files/s | 64.87 MiB | 退出码 `1`，`scan_errors=0, complete=true` |
+| 流式 `normalize --out`（BOM+CRLF+别名+引号+转分号+默认值） | 200,000 行 | 6.74 MiB → 6.93 MiB | 238.7 ms | 837,882 rows/s（28.23 MiB/s） | 66.80 MiB | 200,001 行与规范表头全一致 |
+| 位置参数 `normalize` / `CsvReorderer`（保留额外列+CRLF） | 200,000 行 | 6.74 MiB → 6.36 MiB | 212.1 ms | 942,830 rows/s（31.77 MiB/s） | 66.90 MiB | 200,001 行与无损表头全一致 |
+| 流式 `normalize --out`（同上） | 1,000,000 行 | 34.12 MiB → 35.08 MiB | 772.0 ms | 1,295,375 rows/s（44.20 MiB/s） | 83.65 MiB | 1,000,001 行与规范表头全一致 |
+| 位置参数 `normalize` / `CsvReorderer`（同上） | 1,000,000 行 | 34.12 MiB → 32.21 MiB | 741.3 ms | 1,348,953 rows/s（46.03 MiB/s） | 116.67 MiB | 1,000,001 行与无损表头全一致 |
+
+- **结论**：`CsvNormalizer` 新增的轻量字节计数和关闭守卫未导致可观测的性能或峰值内存退化（100 万行峰值 RSS 为 83.65 MiB）；测试临时目录与大文件样本在脚本 `finally` 块中已自动彻底删除。

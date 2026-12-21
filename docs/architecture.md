@@ -5,19 +5,29 @@
 ExportDrift 将纯算法核心与宿主 I/O 清晰隔离：核心库保持零第三方运行时依赖，原生兼容 JavaScript 与 Wasm GC 双后端；Node.js 文件系统与进程信号适配仅集中在 `cmd/exportdrift/io.mbt`。
 
 ```text
-exportdrift (core library, js + wasm-gc)
+exportdrift (core library, supported_targets = "+js+wasm-gc")
 ├── header.mbt    # RFC 4180 表头解析与增量边界扫描器 HeaderScanner
-├── contract.mbt  # JSON 契约版本校验、别名索引编译（PreparedContract）与快照生成
+├── contract.mbt  # JSON 契约版本校验、别名索引编译（PreparedContract）、128 位指纹与快照生成
 ├── check.mbt     # 表头兼容性检查、列映射与阻塞/提示诊断生成
-├── batch.mbt     # 无回溯 Glob 文件筛选、单文件失败隔离批量引擎、取消令牌与报告格式化
+├── batch.mbt     # 无回溯 Glob 文件筛选、单文件失败隔离批量引擎、取消令牌、v2 重试绑定与报告格式化
 ├── diff.mbt      # 双方向契约结构化差异分析、可确认重命名判定与不确定重命名候选提示
-├── normalize.mbt # 流式 RFC 4180 CSV 解析器 CsvStreamParser 与增量列重排/标准化引擎 CsvNormalizer
+├── bindings.mbt  # 双向规范字段绑定兼容性分析（PreparedContract::diff / diff --both）
+├── normalize.mbt # 流式 RFC 4180 CSV 解析器 CsvStreamParser（含字节上限）与增量标准化引擎 CsvNormalizer（含 closed 守卫）
+├── reorder.mbt   # 流式无损列重排引擎 CsvReorderer（保留额外列、CRLF、严格表头/记录上限与 closed 守卫）
 └── policy.mbt    # 严格模式 CheckPolicy、契约未知字段与拼写检测、分隔符错配与异常名称诊断
 
 cmd/exportdrift (CLI executable, js / Node.js 22.4+)
-├── io.mbt        # 受限流式表头读取、递归目录扫描、流式分块读写暂存发布、取消信号钩子
-└── main.mbt      # snapshot / check / batch / diff / normalize 统一策略参数解析与退出码约定
+├── io.mbt         # 受限流式表头读取、递归目录扫描、错误路径脱敏、硬链接原子发布、取消信号钩子
+├── operations.mbt # 轻量递归巡检 scan（--failures-only）、双向绑定对比 diff --both 与位置参数无损重排
+└── main.mbt       # snapshot / check / batch / diff / normalize 统一策略参数解析与退出码约定
 ```
+
+## 终审前收口加固与模块补齐（0.7.0 – 0.7.3）
+
+1. **轻量巡检、双向绑定与无损重排（0.7.0）**：在 `operations.mbt` 提供 `scan --failures-only` 轻量汇总、在 `bindings.mbt` 提供双向规范字段绑定检查（`diff --both`）并特判单列封闭契约 `optional -> required` 语义、在 `reorder.mbt` 提供保留额外列的流式无损重排 `CsvReorderer`；统一修复首列规范名以 `U+FEFF` 开头时的往返边界。
+2. **硬链接原子发布与统一错误脱敏（0.7.0 / 0.7.3）**：所有文件写出收敛为独占暂存 + `fsync` + `fs.linkSync` 硬链接原子发布，拒绝并发覆盖并将 `EEXIST` 显式映射为友好拒绝提示；在 `node_write_new_file`、`node_read_utf8_limited`、`node_verify_directory`、`node_stream_normalize` 中统一脱敏目标/输入/暂存/用户主目录路径与控制字符。
+3. **流式标准化上限与防重入守卫（0.7.3）**：为 `CsvStreamParser` 增加轻量 UTF-8 字节计数与可选 `header_limit` / `record_limit`，`CsvNormalizer::new` 默认启用 `65536` 字节表头上限与 `16 MiB` 单记录上限；同时借助 `errdefer` 与 `closed` 状态保证 EOF、错误或取消后拒绝重入 `feed`。
+4. **重试策略绑定完善（0.7.3）**：`parse_retry_report` 新增 `current_fail_on_empty` 校验，CLI 传入实际生效的 `opts.fail_on_empty || opts.policy.strict`，防止空任务策略变更后复用旧报告。
 
 ## 终审前专项安全与健全性加固（0.6.0）
 

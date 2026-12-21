@@ -1,5 +1,19 @@
 # 更新日志
 
+## 0.7.3 (2026-12-21)
+
+- **核心库健壮性加固**：
+  - `CsvStreamParser` 支持可选 `header_limit` / `record_limit` 字节上限校验（轻量 UTF-8 字节计数），`CsvNormalizer::new` 默认启用 `65536` 字节表头上限与 `16 MiB` 单记录上限并拒绝非正数配置；同时为 `CsvNormalizer` 增加 `closed` 防重入守卫（EOF、异常或取消后均拒绝再次 `feed`，使用 `errdefer` 确保异常路径一致关闭）。
+  - `parse_retry_report` 新增可选 `current_fail_on_empty` 校验参数，CLI 重试传入实际生效的 `opts.fail_on_empty || opts.policy.strict`，防止 `fail_on_empty` 设置变更后静默复用旧报告。
+- **CLI 与宿主 I/O 优化**：
+  - `cmd/exportdrift/io.mbt` 中 `node_write_new_file`、`node_read_utf8_limited`、`node_verify_directory` 与 `node_stream_normalize` 统一对文件路径、暂存路径、用户主目录路径和控制字符做脱敏处理，并将 `fs.linkSync` 的 `EEXIST` 明确映射为拒绝覆盖提示。
+  - 更新 `usage()` 与 `scan` 缺参/连字符报错信息，显式标注硬链接限制、`scan` 读取/解析错误退出码 `2`、`diff --both` 仅向前不兼容返回 `0` 以及双轨子命令差异。
+- **元数据、示例、CI 与文档同步**：
+  - `moon.mod` 新增 `supported_targets = "+js+wasm-gc"` 显式声明双后端支持。
+  - 新增综合可运行示例 `examples/workflow/`（覆盖 `parse_strict`/`CheckPolicy::strict`、`check_batch_with_policy` 失败隔离、`diff_contract_json` 与 `old.diff(newer)` 双向绑定、`normalize_csv` 与 `reorder_csv`），并纳入 CI 双后端运行测试及 `scripts/check-package.mjs` 打包核验清单。
+  - `.github/actions/verify/action.yml` 增加 90% 最低覆盖率门槛门禁。
+  - 同步更新 `docs/architecture.md`（补全 `0.7.0`–`0.7.3` 模块与设计）、`docs/benchmarks.md`（补测 `scan`、`CsvReorderer` 与加固后 `normalize --out` 实测数据）、`docs/development-history.md`、`docs/acceptance.md` 与 `README.md`（校正精确 MoonBit 占比 `97.25%`、双轨命令对照、硬链接限制说明及测试口径）。
+
 ## 0.7.2 (2026-12-18)
 
 - 新增一页式终审验收对照表 [docs/acceptance.md](docs/acceptance.md)，集中映射各项验收维度、一键复现命令、实测基线与高风险测试锚点，并在 `README.md` 与 `docs/development-history.md` 增加索引入口。

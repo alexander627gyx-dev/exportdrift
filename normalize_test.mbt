@@ -372,3 +372,92 @@ test "normalize rejects unknown default columns, malformed CSV rows, empty input
   assert_true(crlf_out.has_prefix("\u{feff}id,note\r\n"))
   assert_eq(crlf_stats.data_rows, 1)
 }
+
+///|
+test "CsvNormalizer enforces header/record limits and rejects reuse after close" {
+  let schema =
+    #|{"version":1,"delimiter":"comma","allow_extra":false,"enforce_order":true,
+    #| "columns":[{"name":"id","aliases":[],"required":true},{"name":"note","aliases":[],"required":false}]}
+  let prepared = @exportdrift.PreparedContract::parse(schema)
+  // Non-positive limits fail fast.
+  let bad_hdr_lim = Ok(
+    @exportdrift.CsvNormalizer::new(prepared, header_limit=Some(0)),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(bad_hdr_lim is Err(@exportdrift.InvalidPolicyOption(_)))
+  let bad_rec_lim = Ok(
+    @exportdrift.CsvNormalizer::new(prepared, record_limit=Some(-1)),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(bad_rec_lim is Err(@exportdrift.InvalidPolicyOption(_)))
+  // Oversized header and oversized data record raise SyntaxError.
+  let hdr_limited = @exportdrift.CsvNormalizer::new(
+    prepared,
+    header_limit=Some(6),
+  )
+  let hdr_err = Ok(hdr_limited.feed("id,note\n1,a", eof=true, _ => ())) catch {
+    e => Err(e)
+  }
+  match hdr_err {
+    Err(@exportdrift.SyntaxError(1, _, _, msg)) =>
+      assert_true(msg.contains("CSV header exceeds 6 bytes"))
+    _ => fail("expected header limit SyntaxError")
+  }
+  // Subsequent feed after error must fail as closed.
+  let reuse_after_err = Ok(hdr_limited.feed("1,a", eof=true, _ => ())) catch {
+    e => Err(e)
+  }
+  match reuse_after_err {
+    Err(@exportdrift.InvalidPolicyOption(msg)) =>
+      assert_true(msg.contains("closed"))
+    _ => fail("expected closed error after failure")
+  }
+  let rec_limited = @exportdrift.CsvNormalizer::new(
+    prepared,
+    header_limit=Some(64),
+    record_limit=Some(8),
+  )
+  let rec_err = Ok(
+    rec_limited.feed("id,note\n1,abcdefghij\n", eof=true, _ => ()),
+  ) catch {
+    e => Err(e)
+  }
+  match rec_err {
+    Err(@exportdrift.SyntaxError(2, _, _, msg)) =>
+      assert_true(msg.contains("CSV record exceeds 8 bytes"))
+    _ => fail("expected record limit SyntaxError")
+  }
+  // Reuse after normal EOF must also fail as closed.
+  let finished = @exportdrift.CsvNormalizer::new(prepared)
+  let out = StringBuilder()
+  finished.feed("id,note\n1,ok\n", eof=true, chunk => out.write_string(chunk))
+  assert_eq(out.to_string(), "id,note\n1,ok\n")
+  let reuse_after_eof = Ok(finished.feed("2,x\n", eof=true, _ => ())) catch {
+    e => Err(e)
+  }
+  match reuse_after_eof {
+    Err(@exportdrift.InvalidPolicyOption(msg)) =>
+      assert_true(msg.contains("closed"))
+    _ => fail("expected closed error after EOF")
+  }
+  // Reuse after cancellation must fail as closed.
+  let cancelled = @exportdrift.CsvNormalizer::new(prepared)
+  let token = @exportdrift.CancellationToken::new()
+  token.cancel()
+  let cancel_err = Ok(
+    cancelled.feed("id,note\n1,ok\n", eof=true, _ => (), cancel=token),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(cancel_err is Err(@exportdrift.Cancelled(0)))
+  let reuse_after_cancel = Ok(cancelled.feed("id,note\n", eof=true, _ => ())) catch {
+    e => Err(e)
+  }
+  match reuse_after_cancel {
+    Err(@exportdrift.InvalidPolicyOption(msg)) =>
+      assert_true(msg.contains("closed"))
+    _ => fail("expected closed error after cancel")
+  }
+}
