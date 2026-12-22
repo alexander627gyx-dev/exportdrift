@@ -63,3 +63,26 @@
 | 位置参数 `normalize` / `CsvReorderer`（同上） | 1,000,000 行 | 34.12 MiB → 32.21 MiB | 741.3 ms | 1,348,953 rows/s（46.03 MiB/s） | 116.67 MiB | 1,000,001 行与无损表头全一致 |
 
 - **结论**：`CsvNormalizer` 新增的轻量字节计数和关闭守卫未导致可观测的性能或峰值内存退化（100 万行峰值 RSS 为 83.65 MiB）；测试临时目录与大文件样本在脚本 `finally` 块中已自动彻底删除。
+
+## 0.8.0 可复现基准脚本实测（`scripts/benchmark.mjs`）
+
+从 `0.8.0` 起，所有性能实测均可通过仓库内置的 [scripts/benchmark.mjs](../scripts/benchmark.mjs) 一键复现（自动校验输出表头与行数，并在 `finally` 中自动清理全部临时样本）：
+
+```sh
+moon build --target js --release --deny-warn
+# CI 双平台自动运行的快速冒烟（200 文件 + 200,000 行）
+node scripts/benchmark.mjs --rows 200000 --files 200
+# 全规模复现（500 文件 + 1,000,000 行）
+node scripts/benchmark.mjs --rows 1000000 --files 500
+```
+
+| 档位 | 场景 | 规模 | 端到端耗时 | 吞吐量 | 峰值 RSS |
+| --- | --- | --- | --- | --- | --- |
+| **CI 冒烟档** | `scan --failures-only --json` | 200 文件 | 142.3 ms | 1,405 files/s | — |
+| **CI 冒烟档** | `batch --strict --json` | 200 文件 | 166.1 ms | 1,204 files/s | — |
+| **CI 冒烟档** | `normalize --out`（BOM+CRLF+转分号+默认值） | 200,000 行（6.74 → 6.93 MiB） | 225.2 ms | 888,138 rows/s | 66.17 MiB |
+| **CI 冒烟档** | 位置参数 `normalize` / `CsvReorderer` | 200,000 行（6.74 → 6.36 MiB） | 216.2 ms | 925,261 rows/s | 66.05 MiB |
+| **百万行档** | `scan --failures-only --json` | 500 文件 | 290.4 ms | 1,722 files/s | — |
+| **百万行档** | `batch --strict --json` | 500 文件 | 298.6 ms | 1,674 files/s | — |
+| **百万行档** | `normalize --out`（同上） | 1,000,000 行（34.12 → 35.08 MiB） | 762.7 ms | 1,311,142 rows/s | 83.36 MiB |
+| **百万行档** | 位置参数 `normalize` / `CsvReorderer` | 1,000,000 行（34.12 → 32.21 MiB） | 710.5 ms | 1,407,494 rows/s | 115.96 MiB |

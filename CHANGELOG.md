@@ -1,5 +1,25 @@
 # 更新日志
 
+## 0.8.0 (2026-12-22)
+
+### 工程结构模块化拆分（公开 API 零破坏）
+- 按职责拆分全部核心大文件，保持 `pkg.generated.mbti` 与 `0.7.3` 逐字节一致：
+  - `batch.mbt`（1,379 行）拆分为 `batch_filter.mbt`（无回溯 Glob 筛选）、`batch_retry.mbt`（v2 重试报告校验与路径安全）、`batch.mbt`（调度引擎与格式化）；
+  - `diff.mbt`（941 行）拆分为 `diff_model.mbt`（数据模型与文本渲染）、`diff.mbt`（双方向兼容性规则）；
+  - `cmd/exportdrift/io.mbt`（816 行）拆分为 `io.mbt`（进程/诊断/契约读取）、`io_scan.mbt`（受限表头读取与目录扫描）、`io_publish.mbt`（硬链接原子发布与流式标准化）；
+  - `cmd/exportdrift/main.mbt`（1,276 行）拆分为 `args.mbt`、`cmd_snapshot.mbt`、`cmd_check.mbt`、`cmd_batch.mbt`、`cmd_diff.mbt`、`cmd_normalize.mbt` 与精简分发入口 `main.mbt`（97 行）；
+  - `cmd/exportdrift/cli_wbtest.mbt`（2,185 行）拆分为 5 个职责清晰的白盒测试模块（`cli_helpers_wbtest.mbt`、`cli_core_wbtest.mbt`、`cli_batch_wbtest.mbt`、`cli_diff_args_wbtest.mbt`、`cli_normalize_scan_wbtest.mbt`）。
+
+### 独立外部 Oracle、性质测试与覆盖率跃升
+- 新增零第三方依赖的 Python 标准库 `csv` 独立差分 Oracle [scripts/verify_oracle.py](scripts/verify_oracle.py)，使用固定种子覆盖 40 组随机多语言/BOM/CRLF/跨行引号/分隔符互转标准化逐单元格对照、20 组无损列重排对照与逐字节幂等性、7 类对抗畸形样本、以及 20 组随机契约 × 真实 CSV 的 `diff` 健全性交叉验证。
+- 新增纯 MoonBit 性质测试 [property_test.mbt](property_test.mbt)（JS & Wasm GC 双后端运行），验证 1–17 字符随机分块流式等价性、64 KiB+ 自动刷出、契约 JSON 序列化与 128 位指纹往返确定性、`reorder_csv` 幂等性以及重试报告防御边界。
+- 全仓覆盖率提升至 **96.06%（2437/2537）**（纯核心库 **98.38%**），CI 升级为 **全仓 >= 95% + 12 个核心模块逐模块覆盖率下限**门禁。
+
+### 真实生态集成、可复现基准与 1.0 稳定性策略
+- 新增零第三方依赖的端到端 SQLite 入库门禁集成示例 [examples/integrations/sqlite_pipeline.py](examples/integrations/sqlite_pipeline.py)（拦截 `payments-broken.csv`，将合规与改名导出标准化后写入 SQLite 并聚合验证），以及可直接复制的下游 CI 门禁模板 [examples/integrations/github-actions-gate.yml](examples/integrations/github-actions-gate.yml)。
+- 新增可复现基准脚本 [scripts/benchmark.mjs](scripts/benchmark.mjs)（支持 `--rows` / `--files`，自动清理临时样本），CI 双平台自动执行 Python Oracle、SQLite 集成与 20 万行基准冒烟。
+- 新增 [docs/stability.md](docs/stability.md) 明确 `0.8.x` → `1.0.0` API 预冻结面、CLI 推荐主入口 vs 轻量兼容入口选型矩阵、退出码契约与弃用策略；在 `README.md` 顶部补充英文简介与核心验收/文档快速导航。
+
 ## 0.7.3 (2026-12-21)
 
 - **核心库健壮性加固**：

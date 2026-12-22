@@ -1,5 +1,9 @@
 # ExportDrift · CSV 表头变更检查
 
+> **English summary**: ExportDrift is a zero-dependency MoonBit library (`js` + `wasm-gc`) and CLI that gates recurring CSV imports against versioned JSON header contracts — catching missing/ambiguous columns, checking contract compatibility (`diff`), isolating batch directory failures (`batch`), and streaming-normalizing columns with atomic no-overwrite publishing (`normalize`). Verified with an independent Python stdlib `csv` differential oracle, SQLite end-to-end integration, and `96%+` code coverage across Ubuntu & Windows CI.
+
+**快速导航**：[终审验收对照表](docs/acceptance.md) · [1.0 稳定性与入口选型](docs/stability.md) · [架构设计](docs/architecture.md) · [性能基准](docs/benchmarks.md) · [开发历程与 AI 可解释](docs/development-history.md) · [更新日志](CHANGELOG.md)
+
 ExportDrift 是一个 MoonBit 库和命令行工具，在定期导入 CSV 前检查表头。它能按明确声明的别名识别合法改名，发现缺列、重名、额外列、顺序变更和多列争用同一字段，并给出下游可用的列位置映射。比如银行导出文件同时包含「交易编号」和 `Payment ID`，而两个名字都映射到同一个规范字段时，它会阻止导入脚本从两列中随意取一个。
 
 ## 快速开始
@@ -43,9 +47,15 @@ moon build --target js
 moon test --target js --deny-warn
 moon test --target wasm-gc --deny-warn
 node scripts/smoke.mjs _build/js/debug/build/cmd/exportdrift/exportdrift.js
+python3 scripts/verify_oracle.py _build/js/debug/build/cmd/exportdrift/exportdrift.js
+python3 examples/integrations/sqlite_pipeline.py _build/js/debug/build/cmd/exportdrift/exportdrift.js
+moon build --target js --release --deny-warn
+node scripts/benchmark.mjs --cli _build/js/release/build/cmd/exportdrift/exportdrift.js --rows 200000 --files 200
 ```
 
-如需复现 CI 的覆盖率报告，请使用包含 `moon_cove.wasm` 的完整工具链，运行以下命令。报告统计进程内测试命中的覆盖点，不包括额外子进程的执行情况。
+> Windows 上若使用 `python` 命令，可将上面两条 `python3` 替换为 `python`；所有验证与基准脚本均仅使用 Python 3 / Node.js 标准库，无需安装任何第三方依赖，结束后自动清理临时目录。
+
+如需复现 CI 的覆盖率报告与 12 个核心模块逐模块下限门禁，请使用包含 `moon_cove.wasm` 的完整工具链，运行以下命令。报告统计进程内测试命中的覆盖点，不包括额外子进程的执行情况。
 
 ```sh
 moon coverage clean
@@ -103,15 +113,15 @@ pay-001,42.50,2026-12-01,CNY
 
 对于 `scan` 和位置参数重排，以连字符开头的路径请加 `./` 前缀。报告和 CSV 输出均须使用新路径，输出目录所在文件系统须支持硬链接。若校验或写入失败，程序会清理暂存文件。
 
-#### 三组易混模式速查
+#### 推荐主入口 vs 轻量/兼容入口速查（详见 [docs/stability.md](docs/stability.md)）
 
-| 对比维度 | 完整/策略版 | 轻量/无损版 |
+| 对比维度 | 推荐主入口（完整/策略版） | 轻量 / 专用途入口 |
 | --- | --- | --- |
 | 目录巡检 | `batch`（筛选、`--strict`、`--fail-on-empty`、`--retry-from`、跟随文件符号链接，失败/扫描错误/空目录拦截退出 `1`） | `scan`（轻量汇总、`--failures-only`、跳过所有符号链接，读取/解析错误退出 `2`，空目录退出 `0`） |
 | 契约差异 | `diff`（单向 `existing`/`downstream` 分级、`FieldRenamed`、`--fail-on-review`） | `diff --both`（双向绑定检查，仅向后不兼容退出 `1`，仅向前不兼容退出 `0`） |
 | 列标准化 | `normalize --out`（默认 `LF` + 丢弃额外列、默认值填充、分隔符转换、`--strict`/`--json`） | `normalize <c> <in> <out>`（固定 `CRLF` + 保留额外列、不填充缺席可选列、无 `--json`） |
 
-> 两种目录巡检均跳过目录符号链接以避免循环遍历。
+> 两种目录巡检均跳过目录符号链接以避免循环遍历。`0.8.x` 起上述主入口与兼容入口均受 [docs/stability.md](docs/stability.md) 的语义版本与弃用窗口保护。
 
 MoonBit 库中可调用 `old.diff(newer)` 获取 `BindingDiff`，两个参数均为 `PreparedContract`。使用 `prepared.reorder_csv(csv)` 重排字符串，或为每份文件创建 `prepared.reorderer(header_limit=65536, record_limit=16777216)`，逐块调用 `feed(chunk)`，最后调用 `feed("", eof=true)`。每次返回完整记录，发生 `ReorderError` 时应丢弃该文件之前返回的所有片段。
 
@@ -218,7 +228,7 @@ exportdrift check <contract.json> <csv> --strict --min-matched 2 --min-match-rat
 在调用方的 MoonBit 项目根目录安装：
 
 ```sh
-moon add alexander627gyx-dev/exportdrift@0.7.3
+moon add alexander627gyx-dev/exportdrift@0.8.0
 ```
 
 在调用方的 `moon.pkg` 中导入：
@@ -357,6 +367,15 @@ ExportDrift 的定位非常明确：**专注定期 CSV 导入前的表头契约�
 
 简言之：**先用 ExportDrift 守住表头契约、演进兼容与规范列输出，再交由下游 CSV 解析器、类型校验框架或 ETL 管道完成入库与业务加工。**
 
+### 端到端生态集成与 CI 门禁模板
+
+- **SQLite 入库门禁（零外部依赖）**：[examples/integrations/sqlite_pipeline.py](examples/integrations/sqlite_pipeline.py) 演示在入库 SQLite 前调用 `exportdrift normalize --strict --out` 拦截含歧义/缺列的 `payments-broken.csv`，并将正常与改名导出统一标准化写入 `payments` 表后执行 SQL 聚合验证：
+  ```sh
+  python3 examples/integrations/sqlite_pipeline.py _build/js/debug/build/cmd/exportdrift/exportdrift.js
+  ```
+- **独立 Python 标准库 `csv` 差分 Oracle**：[scripts/verify_oracle.py](scripts/verify_oracle.py) 用 Python 标准库 `csv` 对随机多语言/BOM/CRLF/跨行引号 CSV 做逐单元格差分对照、无损重排幂等性校验与 `diff` 健全性交叉验证。
+- **可直接复制的 GitHub Actions 门禁模板**：[examples/integrations/github-actions-gate.yml](examples/integrations/github-actions-gate.yml) 展示如何在下游数据仓库 PR 中自动运行 `diff --fail-on-review` 与 `batch --strict --fail-on-empty --out` 并归档审计报告。
+
 ## 已知限制
 
 - 仅支持契约版本 `1` 与三种显式分隔符（`comma`、`semicolon`、`tab`）。
@@ -375,11 +394,11 @@ ExportDrift 的定位非常明确：**专注定期 CSV 导入前的表头契约�
 - **多后端宿主适配**：在 MoonBit 原生文件系统接口成熟后，评估提供不依赖 Node.js 的原生 CLI 构建目标，同时继续保持核心库 `js` 与 `wasm-gc` 双后端零依赖。
 - **批量标准化流水线**：结合 `batch` 失败隔离模型与 `normalize` 原子发布机制，提供目录级批量标准化与失败清单定向续跑。
 
-更多验收对照、架构说明、性能测试数据、开发历程与 AI 协作透明说明、版本记录请参见 [docs/acceptance.md](docs/acceptance.md)、[docs/architecture.md](docs/architecture.md)、[docs/benchmarks.md](docs/benchmarks.md)、[docs/development-history.md](docs/development-history.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+更多验收对照、1.0 稳定性策略、架构说明、性能测试数据、开发历程与 AI 协作透明说明、版本记录请参见 [docs/acceptance.md](docs/acceptance.md)、[docs/stability.md](docs/stability.md)、[docs/architecture.md](docs/architecture.md)、[docs/benchmarks.md](docs/benchmarks.md)、[docs/development-history.md](docs/development-history.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 开发历程与 AI 协作透明说明
 
-ExportDrift 自 2026-12-04 立项演进至 `v0.7.3`（36 个有效提交、16 个 Mooncakes 发布版本）。项目在开发过程中使用 AI 编程助手辅助实现、重构与边界测试扩展，需求边界、契约与兼容性语义、对抗缺陷复现以及每次发布的最终验收均由人工主导并负责；核心逻辑全部采用强类型、确定性的纯 MoonBit 实现（按 LF 字节统计 MoonBit 占比 97.25%，24 个 `.mbt` 文件），并通过 704 组双方向穷举健全性属性测试、双后端测试（JS 119 项 / Wasm GC 81 项 / 独立示例 `examples/workflow` 1 项 / `cli_wbtest` 子进程测试 38 项 + `smoke.mjs` 3 项 Node.js 环境检查）、92.71% 覆盖率（CI 设 >= 90% 门槛）、百万行流式重解析验证与 Ubuntu/Windows 双平台 CI 保障结果可解释、可复现。完整的阶段演进、人机分工与真实踩坑修复复盘见 [docs/development-history.md](docs/development-history.md)，一页式终审验收与一键复现索引见 [docs/acceptance.md](docs/acceptance.md)。
+ExportDrift 自 2026-12-04 立项演进至 `v0.8.0`（37 个有效提交、17 个 Mooncakes 发布版本）。项目在开发过程中使用 AI 编程助手辅助实现、重构与边界测试扩展，需求边界、契约与兼容性语义、对抗缺陷复现以及每次发布的最终验收均由人工主导并负责；核心逻辑全部采用强类型、确定性的纯 MoonBit 实现（按 LF 字节统计 MoonBit 占比 91.52%，40 个 `.mbt` 文件共 417,735 字节，含独立 Python `csv` Oracle 与 SQLite 集成验证脚本），并通过 704 组双方向穷举健全性属性测试、随机分块流式性质测试、独立 Python 标准库 `csv` 差分 Oracle、双后端测试（JS 125 项 / Wasm GC 85 项 / 独立示例 `examples/workflow` 1 项 / `cli_wbtest` 子进程测试 40 项 + `smoke.mjs` 3 项 Node.js 环境检查）、96.06% 全仓覆盖率（纯核心库 98.38%，CI 设全仓 >= 95% 及 12 核心模块逐模块下限）、百万行流式重解析验证与 Ubuntu/Windows 双平台 CI 保障结果可解释、可复现。完整的阶段演进、人机分工与真实踩坑修复复盘见 [docs/development-history.md](docs/development-history.md)，一页式终审验收与一键复现索引见 [docs/acceptance.md](docs/acceptance.md)。
 
 ## 验证和发布
 

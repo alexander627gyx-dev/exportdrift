@@ -1,6 +1,6 @@
 name = "alexander627gyx-dev/exportdrift"
 
-version = "0.7.3"
+version = "0.8.0"
 
 readme = "README.md"
 

@@ -1,0 +1,51 @@
+# Copy into `.github/workflows/csv-contract-gate.yml` in a downstream repository
+# to gate recurring CSV exports and schema contract upgrades before ETL import.
+name: CSV Contract Gate
+
+on:
+  pull_request:
+    paths:
+      - 'contracts/**'
+      - 'incoming/**/*.csv'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - name: Install MoonBit toolchain
+        run: |
+          curl --fail --silent --show-error --location https://cli.moonbitlang.com/install/unix.sh -o "$RUNNER_TEMP/install-moonbit.sh"
+          bash "$RUNNER_TEMP/install-moonbit.sh"
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+      - name: Build ExportDrift CLI from pinned release tag
+        run: |
+          git clone --depth 1 --branch v0.8.0 https://github.com/alexander627gyx-dev/exportdrift.git "$RUNNER_TEMP/exportdrift"
+          cd "$RUNNER_TEMP/exportdrift"
+          moon build --target js --release --deny-warn
+      - name: Gate breaking or manual-review contract changes
+        if: hashFiles('contracts/payments.v1.json', 'contracts/payments.v2.json') != ''
+        run: |
+          node "$RUNNER_TEMP/exportdrift/_build/js/release/build/cmd/exportdrift/exportdrift.js" \
+            diff contracts/payments.v1.json contracts/payments.v2.json \
+            --direction existing --fail-on-review --json
+      - name: Inspect incoming exports strictly and publish audit report
+        run: |
+          node "$RUNNER_TEMP/exportdrift/_build/js/release/build/cmd/exportdrift/exportdrift.js" \
+            batch contracts/payments.v2.json incoming \
+            --strict --fail-on-empty --out "$RUNNER_TEMP/batch-report.json" --json
+      - name: Upload batch inspection report
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: exportdrift-batch-report
+          path: ${{ runner.temp }}/batch-report.json
+          if-no-files-found: ignore
+          retention-days: 14

@@ -6,21 +6,46 @@ ExportDrift 将纯算法核心与宿主 I/O 清晰隔离：核心库保持零第
 
 ```text
 exportdrift (core library, supported_targets = "+js+wasm-gc")
-├── header.mbt    # RFC 4180 表头解析与增量边界扫描器 HeaderScanner
-├── contract.mbt  # JSON 契约版本校验、别名索引编译（PreparedContract）、128 位指纹与快照生成
-├── check.mbt     # 表头兼容性检查、列映射与阻塞/提示诊断生成
-├── batch.mbt     # 无回溯 Glob 文件筛选、单文件失败隔离批量引擎、取消令牌、v2 重试绑定与报告格式化
-├── diff.mbt      # 双方向契约结构化差异分析、可确认重命名判定与不确定重命名候选提示
-├── bindings.mbt  # 双向规范字段绑定兼容性分析（PreparedContract::diff / diff --both）
-├── normalize.mbt # 流式 RFC 4180 CSV 解析器 CsvStreamParser（含字节上限）与增量标准化引擎 CsvNormalizer（含 closed 守卫）
-├── reorder.mbt   # 流式无损列重排引擎 CsvReorderer（保留额外列、CRLF、严格表头/记录上限与 closed 守卫）
-└── policy.mbt    # 严格模式 CheckPolicy、契约未知字段与拼写检测、分隔符错配与异常名称诊断
+├── header.mbt       # RFC 4180 表头解析与增量边界扫描器 HeaderScanner
+├── contract.mbt     # JSON 契约版本校验、别名索引编译（PreparedContract）、128 位指纹与快照生成
+├── check.mbt        # 表头兼容性检查、列映射与阻塞/提示诊断生成
+├── batch_filter.mbt # 路径规范化与多项式时间无回溯 Glob 筛选器 BatchFilter
+├── batch_retry.mbt  # v2 历史批量报告完整性、指纹/策略/fail_on_empty 绑定与相对路径越界校验
+├── batch.mbt        # 单文件失败隔离批量调度引擎、取消令牌、汇总模型与文本格式化
+├── diff_model.mbt   # 契约差异数据模型、影响分级与确定性文本报告格式化
+├── diff.mbt         # 双方向契约结构化差异分析、可确认重命名判定与不确定重命名候选提示
+├── bindings.mbt     # 双向规范字段绑定兼容性分析（PreparedContract::diff / diff --both）
+├── normalize.mbt    # 流式 RFC 4180 解析器 CsvStreamParser（含字节上限）与增量标准化引擎 CsvNormalizer（含 closed 守卫）
+├── reorder.mbt      # 流式无损列重排引擎 CsvReorderer（保留额外列、CRLF、严格表头/记录上限与 closed 守卫）
+├── policy.mbt       # 严格模式 CheckPolicy、契约未知字段与拼写检测、分隔符错配与异常名称诊断
+└── property_test.mbt # 纯 MoonBit 性质测试（随机分块等价性、契约往返确定性、幂等性与边界回归）
 
 cmd/exportdrift (CLI executable, js / Node.js 22.4+)
-├── io.mbt         # 受限流式表头读取、递归目录扫描、错误路径脱敏、硬链接原子发布、取消信号钩子
-├── operations.mbt # 轻量递归巡检 scan（--failures-only）、双向绑定对比 diff --both 与位置参数无损重排
-└── main.mbt       # snapshot / check / batch / diff / normalize 统一策略参数解析与退出码约定
+├── io.mbt           # 进程参数/标准错误/终端转义、受限 UTF-8 读取、取消信号钩子与契约加载
+├── io_scan.mbt      # 受限流式表头读取、递归目录扫描、目录可读性校验与重试报告加载
+├── io_publish.mbt   # 独占暂存 + fsync + 硬链接原子发布、错误脱敏与 64 KiB 流式标准化读写
+├── args.mbt         # 统一参数扫描器、PolicyBuilder、重复/互斥/数值/连字符参数校验
+├── cmd_snapshot.mbt # snapshot 子命令
+├── cmd_check.mbt    # check 子命令与终端报告渲染
+├── cmd_batch.mbt    # batch 子命令（含筛选、重试与进度/取消）
+├── cmd_diff.mbt     # diff 子命令分发（单向分级与双向绑定）
+├── cmd_normalize.mbt # normalize --out 流式标准化子命令
+├── operations.mbt   # 轻量递归巡检 scan（--failures-only）、双向绑定对比 diff --both 与位置参数无损重排
+├── main.mbt         # 精简 CLI 入口（usage、run 命令分发与 execute，97 行）
+└── cli_*_wbtest.mbt # 按领域拆分的 5 个白盒测试模块（helpers / core / batch / diff_args / normalize_scan）
+
+scripts/ & examples/integrations/ (external verification & ecosystem adapters)
+├── scripts/verify_oracle.py                    # 零依赖 Python 标准库 csv 独立差分 Oracle
+├── scripts/benchmark.mjs                       # 可复现目录巡检与流式大文件性能基准脚本
+├── examples/integrations/sqlite_pipeline.py    # 零依赖 ExportDrift -> SQLite 端到端入库门禁示例
+└── examples/integrations/github-actions-gate.yml # 下游仓库可复制 CI 门禁工作流模板
 ```
+
+## 工程结构拆分与独立验证建设（0.8.0）
+
+1. **模块化拆解与零接口漂移**：将原有的 5 个大型源码/测试文件按职责拆分为清晰的小型同包模块（`batch_filter.mbt` / `batch_retry.mbt` / `batch.mbt`、`diff_model.mbt` / `diff.mbt`、`io.mbt` / `io_scan.mbt` / `io_publish.mbt`、`args.mbt` + 独立子命令文件 + 97 行 `main.mbt`、5 个按主题拆分的 `cli_*_wbtest.mbt`），并通过 `moon info --target js` 逐字节核验 `pkg.generated.mbti` 哈希与 `0.7.3` 完全一致。
+2. **双层独立验证体系**：在纯 MoonBit 双后端性质测试（[property_test.mbt](../property_test.mbt)）之外，引入完全独立的 Python 标准库 `csv` 差分 Oracle（[scripts/verify_oracle.py](../scripts/verify_oracle.py)），交叉校验随机多语言/BOM/CRLF/跨行引号 CSV 的逐单元格标准化输出、无损重排幂等性、对抗畸形输入阻断与真实 CSV `diff` 健全性。
+3. **生态集成与质量硬门禁**：补充零依赖 SQLite 端到端入库门禁示例与可复制 GitHub Actions 模板；在双平台 CI 中加入 **全仓 >= 95% 与 12 个核心模块逐模块覆盖率下限** 门禁，并同步运行 Python Oracle、SQLite 集成与 20 万行性能基准冒烟。
 
 ## 终审前收口加固与模块补齐（0.7.0 – 0.7.3）
 

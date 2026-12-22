@@ -37,7 +37,34 @@ runs:
           moon test --target js --deny-warn --enable-coverage
           report="$(moon coverage report -f full_summary)"
           printf '%s\n' "$report"
-          node -e 'const s=process.argv[1]; const m=s.match(/(\d+)\s*\/\s*(\d+)/g); if(!m){console.error("Missing coverage totals");process.exit(1)} const last=m[m.length-1].match(/(\d+)\s*\/\s*(\d+)/); const pct=Number(last[1])/Number(last[2])*100; console.log("Coverage gate:",pct.toFixed(2)+"% (min 90.00%)"); if(pct<90){console.error("Coverage fell below 90%");process.exit(1)}' "$report"
+          node -e '
+            const lines = process.argv[1].trim().split(/\r?\n/);
+            const floors = {
+              "header.mbt": 98, "contract.mbt": 98, "check.mbt": 98,
+              "bindings.mbt": 98, "diff_model.mbt": 95, "diff.mbt": 95,
+              "batch_filter.mbt": 95, "normalize.mbt": 95, "reorder.mbt": 95,
+              "batch_retry.mbt": 95, "batch.mbt": 95, "policy.mbt": 94
+            };
+            const seen = {};
+            let totalPct = null;
+            for (const line of lines) {
+              const m = line.match(/^([^:]+):\s*(\d+)\s*\/\s*(\d+)/);
+              if (!m) continue;
+              const name = m[1].trim().replace(/\\/g, "/");
+              const pct = Number(m[2]) / Number(m[3]) * 100;
+              if (name === "Total") totalPct = pct;
+              else seen[name] = pct;
+            }
+            if (totalPct === null) { console.error("Missing Total coverage"); process.exit(1); }
+            console.log("Total coverage gate:", totalPct.toFixed(2) + "% (min 95.00%)");
+            if (totalPct < 95) { console.error("Total coverage fell below 95%"); process.exit(1); }
+            for (const [mod, minPct] of Object.entries(floors)) {
+              const got = seen[mod];
+              if (got === undefined) { console.error("Missing module in coverage report:", mod); process.exit(1); }
+              if (got < minPct) { console.error(`Module ${mod} coverage ${got.toFixed(2)}% < ${minPct}%`); process.exit(1); }
+            }
+            console.log("All 12 core module coverage floors passed.");
+          ' "$report"
         fi
     - name: Run the examples (js & wasm-gc)
       shell: bash
@@ -48,9 +75,16 @@ runs:
         moon run --target wasm-gc examples/workflow
         moon test --target js examples/workflow --deny-warn
         moon test --target wasm-gc examples/workflow --deny-warn
-    - name: Test the built CLI
+    - name: Test the built CLI, independent Python csv oracle, SQLite integration, and benchmark smoke
       shell: bash
-      run: node scripts/smoke.mjs _build/js/debug/build/cmd/exportdrift/exportdrift.js
+      run: |
+        node scripts/smoke.mjs _build/js/debug/build/cmd/exportdrift/exportdrift.js
+        PY=python3
+        command -v python3 >/dev/null 2>&1 || PY=python
+        "$PY" scripts/verify_oracle.py _build/js/debug/build/cmd/exportdrift/exportdrift.js
+        "$PY" examples/integrations/sqlite_pipeline.py _build/js/debug/build/cmd/exportdrift/exportdrift.js
+        moon build --target js --release --deny-warn
+        node scripts/benchmark.mjs --cli _build/js/release/build/cmd/exportdrift/exportdrift.js --rows 200000 --files 200
     - name: Build and test the extracted Mooncakes package
       shell: bash
       run: |
