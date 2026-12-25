@@ -571,3 +571,298 @@ test "diff covers multi-way alias overlap candidates, downstream required remova
   assert_eq(@exportdrift.ChangeImpact::ManualReview.label(), "manual_review")
   assert_eq(@exportdrift.ChangeImpact::Breaking.label(), "breaking")
 }
+
+///|
+test "single-column order and implicit presence do not break valid exports" {
+  let loose = {
+    ..base_v1_contract(),
+    columns: [{ name: "id", aliases: ["key"], required: false, }],
+    allow_extra: false,
+  }
+  let strict = {
+    ..loose,
+    columns: [{ name: "id", aliases: ["key"], required: true, }],
+    enforce_order: true,
+  }
+  let forward = @exportdrift.diff_contracts(loose, strict)
+  let reverse = @exportdrift.diff_contracts(
+    strict,
+    loose,
+    direction=DownstreamConsumer,
+  )
+  for diff in [forward, reverse] {
+    assert_eq(diff.summary.compatible, 2)
+    assert_false(diff.is_breaking())
+  }
+  let open = { ..loose, allow_extra: true, }
+  let ordered = { ..open, enforce_order: true, }
+  assert_false(@exportdrift.diff_contracts(open, ordered).is_breaking())
+  let required = { ..strict, allow_extra: true, }
+  assert_true(@exportdrift.diff_contracts(open, required).is_breaking())
+  assert_true(
+    @exportdrift.diff_contracts(required, open, direction=DownstreamConsumer).is_breaking(),
+  )
+}
+
+///|
+test "multiple shared aliases identify a single rename but split ownership needs review" {
+  let old = {
+    ..base_v1_contract(),
+    allow_extra: false,
+    columns: [{ name: "account", aliases: ["id", "key"], required: true, }],
+  }
+  let renamed = {
+    ..old,
+    columns: [
+      { name: "user", aliases: ["account", "id", "key"], required: true, },
+    ],
+  }
+  let diff = @exportdrift.diff_contracts(old, renamed)
+  assert_eq(diff.changes.length(), 1)
+  assert_true(diff.changes[0].kind is FieldRenamed)
+  assert_true(diff.changes[0].detail.contains("account, id, key"))
+  let split = {
+    ..old,
+    columns: [
+      { name: "user", aliases: ["account", "id"], required: true, },
+      { name: "code", aliases: ["key"], required: false, },
+    ],
+  }
+  let ambiguous = @exportdrift.diff_contracts(old, split)
+  assert_false(ambiguous.changes.any(c => c.kind is FieldRenamed))
+  assert_true(ambiguous.needs_review())
+  let reverse = @exportdrift.diff_contracts(split, old)
+  assert_false(reverse.changes.any(c => c.kind is FieldRenamed))
+  assert_true(reverse.needs_review())
+}
+
+///|
+test "reordering reports both sides of a swap and uses original names before a rename" {
+  let old = @exportdrift.snapshot_header(["id", "amount", "date"], Comma)
+  let next = {
+    ..old,
+    columns: [
+      old.columns[1],
+      { name: "payment_id", aliases: ["id"], required: true, },
+      old.columns[2],
+    ],
+  }
+  for
+    direction in [
+      @exportdrift.CompatibilityDirection::ExistingExports,
+      DownstreamConsumer,
+    ] {
+    let diff = @exportdrift.diff_contracts(old, next, direction~)
+    let order = diff.changes.filter(c => c.kind is FieldOrderChanged)
+    assert_eq(order.length(), 1)
+    assert_eq(order[0].old_value, Some("id, amount, date"))
+    assert_eq(order[0].new_value, Some("amount, payment_id, date"))
+    assert_eq(order[0].fields, ["payment_id", "amount"])
+    assert_true(order[0].impact is Breaking)
+  }
+}
+
+///|
+test "relative order includes crossed columns even at the same position but ignores insertions" {
+  let old = @exportdrift.snapshot_header(["a", "b", "c", "d", "e"], Comma)
+  let next = @exportdrift.snapshot_header(["x", "c", "b", "a", "d", "e"], Comma)
+  let order = @exportdrift.diff_contracts(old, next).changes.filter(c => {
+    c.kind is FieldOrderChanged
+  })
+  assert_eq(order[0].fields, ["a", "b", "c"])
+  let inserted = @exportdrift.snapshot_header(
+    ["x", "a", "b", "c", "d", "e"],
+    Comma,
+  )
+  assert_false(
+    @exportdrift.diff_contracts(old, inserted).changes.any(c => {
+      c.kind is FieldOrderChanged
+    }),
+  )
+}
+
+///|
+test "order diagnostics agree with pairwise crossings for every four-column permutation" {
+  let names = ["a", "b", "c", "d"]
+  let old = @exportdrift.snapshot_header(names, Comma)
+  let mut checked = 0
+  for i in 0..<4 {
+    for j in 0..<4 {
+      if i == j {
+        continue
+      }
+      for k in 0..<4 {
+        if k == i || k == j {
+          continue
+        }
+        let indices = [i, j, k, 6 - i - j - k]
+        let next = @exportdrift.snapshot_header(
+          indices.map(p => names[p]),
+          Comma,
+        )
+        let expected = []
+        for p in 0..<4 {
+          let mut crossed = false
+          for q in 0..<4 {
+            if (p < q) != (indices[p] < indices[q]) {
+              crossed = true
+            }
+          }
+          if crossed {
+            expected.push(names[indices[p]])
+          }
+        }
+        let diff = @exportdrift.diff_contracts(old, next)
+        assert_eq(diff.is_breaking(), !expected.is_empty())
+        let fields = if diff.changes.is_empty() {
+          []
+        } else {
+          diff.changes[0].fields
+        }
+        assert_eq(fields.length(), expected.length())
+        for name in expected {
+          assert_true(fields.contains(name))
+        }
+        checked += 1
+      }
+    }
+  }
+  assert_eq(checked, 24)
+}
+
+///|
+test "rename similarity counts Unicode scalars in both length and distance" {
+  let old = @exportdrift.snapshot_header(
+    ["abcde", "🧾🧾🧾🧾🧾"],
+    Comma,
+  )
+  let next = @exportdrift.snapshot_header(
+    ["🧾🧾🍋🍋🍋", "abxyz"],
+    Comma,
+  )
+  let candidates = @exportdrift.diff_contracts(old, next).changes.filter(c => {
+    c.kind is RenameCandidate
+  })
+  assert_eq(candidates.length(), 2)
+  assert_false(candidates.any(c => c.detail.contains("lexically close")))
+  let closer = @exportdrift.snapshot_header(
+    ["🧾🧾🧾🍋🍋", "abcxy"],
+    Comma,
+  )
+  let accepted = @exportdrift.diff_contracts(old, closer).changes.filter(c => {
+    c.detail.contains("edit distance 2")
+  })
+  assert_eq(accepted.length(), 2)
+}
+
+///|
+test "candidate distance handles insertions, deletions and the exact one-third limit" {
+  for
+    pair in [
+      ("abc123xyz", "abcxyz"),
+      ("abcxyz", "abc123xyz"),
+      ("abc123xyz", "abc456xyz"),
+      ("abc123xyz", "abc4567xyz"),
+      ("a12345678", "12345678b"),
+    ] {
+    let (a, b) = pair
+    let old = @exportdrift.snapshot_header([a, "fixed"], Comma)
+    let next = @exportdrift.snapshot_header(["fixed", b], Comma)
+    let candidates = @exportdrift.diff_contracts(old, next).changes.filter(c => {
+      c.kind is RenameCandidate
+    })
+    if b == "abc4567xyz" {
+      assert_true(candidates.is_empty())
+    } else {
+      assert_eq(candidates.length(), 1)
+      let expected = if b == "12345678b" { 2 } else { 3 }
+      assert_true(candidates[0].detail.contains("edit distance \{expected} "))
+    }
+  }
+}
+
+///|
+test "order enforcement cannot break a closed source with one shared column" {
+  let old = {
+    ..@exportdrift.snapshot_header(["id"], Comma),
+    enforce_order: false,
+  }
+  let next = {
+    ..old,
+    enforce_order: true,
+    columns: [{ name: "memo", aliases: [], required: false, }, old.columns[0]],
+  }
+  let forward = @exportdrift.diff_contracts(old, next)
+  let reverse = @exportdrift.diff_contracts(
+    next,
+    old,
+    direction=DownstreamConsumer,
+  )
+  for diff in [forward, reverse] {
+    assert_eq(diff.summary.overall_impact, Compatible)
+  }
+  let open_old = { ..old, allow_extra: true, }
+  let open_next = { ..next, allow_extra: true, }
+  assert_true(@exportdrift.diff_contracts(open_old, open_next).is_breaking())
+  let both = { ..next, enforce_order: false, }
+  assert_true(@exportdrift.diff_contracts(both, next).is_breaking())
+}
+
+///|
+test "order enforcement counts alias-backed renames as shared columns" {
+  let old = {
+    ..@exportdrift.snapshot_header(["id", "price"], Comma),
+    enforce_order: false,
+  }
+  let next = {
+    ..old,
+    enforce_order: true,
+    columns: [
+      { name: "key", aliases: ["id"], required: true, },
+      { name: "amount", aliases: ["price"], required: true, },
+    ],
+  }
+  assert_true(@exportdrift.diff_contracts(old, next).is_breaking())
+  let only = { ..old, columns: [old.columns[0]], }
+  let expanded = {
+    ..next,
+    columns: [next.columns[0], { name: "memo", aliases: [], required: false, }],
+  }
+  assert_eq(
+    @exportdrift.diff_contracts(only, expanded).summary.overall_impact,
+    Compatible,
+  )
+}
+
+///|
+test "ambiguous renames can still expose an ordering conflict" {
+  let source = {
+    ..base_v1_contract(),
+    allow_extra: false,
+    columns: [
+      { name: "id", aliases: ["key"], required: true, },
+      { name: "amount", aliases: ["total"], required: true, },
+    ],
+  }
+  let next = {
+    ..source,
+    enforce_order: true,
+    columns: [
+      { name: "key", aliases: ["amount"], required: true, },
+      { name: "total", aliases: ["id"], required: true, },
+    ],
+  }
+  let header = ["total", "key"]
+  assert_true(@exportdrift.check_header(source, header).compatible)
+  assert_true(
+    @exportdrift.check_header(next, header).issues.any(i => {
+      i.code == "order_changed"
+    }),
+  )
+  let report = @exportdrift.diff_contracts(source, next)
+  assert_true(
+    report.changes.any(c => {
+      c.kind is EnforceOrderChanged && c.impact is Breaking
+    }),
+  )
+}

@@ -48,7 +48,9 @@ pub fn validate_report_relative_path(
       "report path must be relative (rejected absolute path \{Json(raw).stringify()})",
     )
   }
-  let chars = raw.to_array()
+  // A leading ./ can conceal a drive prefix until normalization.
+  let normalized = normalize_batch_path(raw)
+  let chars = normalized.to_array()
   if chars.length() >= 2 && chars[1] == ':' {
     let drive = ascii_lower(chars[0])
     if drive >= 'a' && drive <= 'z' {
@@ -57,7 +59,6 @@ pub fn validate_report_relative_path(
       )
     }
   }
-  let normalized = normalize_batch_path(raw)
   if normalized == "." {
     if allow_root_dot {
       return "."
@@ -95,6 +96,9 @@ fn json_int_field(
   if n < 0 {
     raise InvalidRetryReport("\{context}.\{name} must be non-negative")
   }
+  if val is Number(_, repr=Some(raw)) && compare_json_uint(raw, n) != 0 {
+    raise InvalidRetryReport("\{context}.\{name} must be an exact integer")
+  }
   n
 }
 
@@ -122,24 +126,181 @@ pub fn parse_retry_report(
   current_fail_on_empty~ : Bool? = None,
   strict_binding~ : Bool = false,
 ) -> RetryPlan raise RetryReportError {
+  let (plan, _) = parse_retry_report_with_options(
+    report_json,
+    current_contract,
+    current_policy~,
+    current_fail_on_empty~,
+    strict_binding~,
+  )
+  plan
+}
+
+///|
+/// Validate once and recover the execution options for a retry. A v2
+/// report retains its empty-selection guard even after a directory recovers.
+pub fn parse_retry_report_with_options(
+  report_json : String,
+  current_contract : PreparedContract,
+  current_policy~ : CheckPolicy? = None,
+  current_fail_on_empty~ : Bool? = None,
+  strict_binding~ : Bool = false,
+) -> (RetryPlan, BatchOptions) raise RetryReportError {
   let content = if report_json.has_prefix("\u{feff}") {
     report_json[1:]
   } else {
     report_json[:]
   }
-  let parsed = @json.parse(content, reject_duplicate_keys=true) catch {
+  let parsed = @json.parse(
+    content,
+    reject_duplicate_keys=true,
+    preserve_number_repr=true,
+  ) catch {
     err => raise InvalidRetryReport("malformed JSON report: \{err.to_string()}")
   }
   guard parsed is Object(root) else {
     raise InvalidRetryReport("batch report root must be a JSON object")
   }
 
+  let (report_version, failed_files, failed_dirs) = validated_report_paths(root)
+  let is_legacy = report_version == 1
+  let warnings : Array[String] = []
+  let mut source_mode = "full"
+  let mut saved_filter : BatchFilter? = None
+  let mut fail_on_empty = false
+  if is_legacy {
+    if strict_binding {
+      raise InvalidRetryReport(
+        "legacy batch report lacks contract fingerprint and policy binding; run a full batch inspection under strict mode",
+      )
+    }
+    warnings.push(
+      "legacy batch report has no contract fingerprint or policy metadata; retry results verify listed failed files only and do not establish full-directory compliance",
+    )
+  } else {
+    guard root.get("metadata") is Some(meta_json) else {
+      raise InvalidRetryReport("v2 batch report is missing metadata object")
+    }
+    // Preserve the original spelling until thresholds have passed the same
+    // checks as CLI input. Floating-point decoding can hide underflow or
+    // round a fractional count to an integer.
+    if meta_json is { "policy": Object(policy), .. } {
+      if policy.get("min_matched_columns") is Some(Number(_, ..)) {
+        ignore(json_int_field(policy, "min_matched_columns", "metadata.policy"))
+      }
+      if policy.get("min_match_ratio") is Some(Number(_, repr=Some(raw))) {
+        ignore(CheckPolicy::parse_match_ratio(raw)) catch {
+          InvalidPolicy(reason) =>
+            raise InvalidRetryReport("invalid saved min_match_ratio: \{reason}")
+        }
+      }
+    }
+    let meta : BatchMetadata = @json.from_json(meta_json) catch {
+      err =>
+        raise InvalidRetryReport(
+          "invalid batch report metadata: \{err.to_string()}",
+        )
+    }
+    meta.policy.validate() catch {
+      InvalidPolicy(reason) =>
+        raise InvalidRetryReport("invalid saved policy: \{reason}")
+    }
+    fail_on_empty = meta.fail_on_empty || meta.policy.strict
+    source_mode = meta.mode
+    saved_filter = Some(meta.filter)
+    let current_fp = current_contract.fingerprint()
+    if meta.contract_fingerprint != current_fp {
+      raise InvalidRetryReport(
+        "contract changed since historical batch report (expected fingerprint \{meta.contract_fingerprint}, got \{current_fp}); run a full batch inspection instead",
+      )
+    }
+    if current_policy is Some(pol) && meta.policy != pol {
+      raise InvalidRetryReport(
+        "check policy changed since historical batch report; run a full batch inspection instead",
+      )
+    }
+    if current_fail_on_empty is Some(expected_fail_on_empty) &&
+      meta.fail_on_empty != expected_fail_on_empty {
+      raise InvalidRetryReport(
+        "fail_on_empty setting changed since historical batch report; run a full batch inspection instead",
+      )
+    }
+  }
+
+  // Directory failures are intentionally outside the file filter. Files
+  // retried directly must have been selectable in the original batch.
+  if saved_filter is Some(filter) {
+    let matcher = filter.compile()
+    for path in failed_files {
+      if !(matcher.select_path(path) is Selected) {
+        raise InvalidRetryReport(
+          "failed file outside the stored filter: \{Json(path).stringify()}",
+        )
+      }
+    }
+  }
+  if failed_files.is_empty() && failed_dirs.is_empty() {
+    raise InvalidRetryReport(
+      "historical batch report contains no failed files or failed directories to retry",
+    )
+  }
+
+  let plan : RetryPlan = {
+    report_version,
+    is_legacy,
+    source_mode,
+    failed_files,
+    failed_dirs,
+    filter: saved_filter,
+    warnings,
+  }
+  (plan, { mode: "retry", fail_on_empty, })
+}
+
+///|
+/// Extract failed file paths from a previously serialized batch JSON report.
+/// Rejects cancelled, incomplete, corrupted, duplicate, or escaping-path reports.
+pub fn extract_failed_paths(report_json : String) -> Array[String] raise {
+  let content = if report_json.has_prefix("\u{feff}") {
+    report_json[1:]
+  } else {
+    report_json[:]
+  }
+  let parsed = @json.parse(
+    content,
+    reject_duplicate_keys=true,
+    preserve_number_repr=true,
+  )
+  guard parsed is Object(root) else {
+    raise InvalidContract("batch report root must be a JSON object")
+  }
+  try {
+    // Unversioned results-only documents predate batch summaries.
+    if !root.contains("summary") &&
+      !root.contains("report_version") &&
+      !root.contains("metadata") &&
+      !root.contains("scan_errors") {
+      guard root.get("results") is Some(Array(entries)) else {
+        raise InvalidRetryReport("batch report is missing a results array")
+      }
+      collect_failed_files(entries, None)
+    } else {
+      let (_, files, _) = validated_report_paths(root)
+      files
+    }
+  } catch {
+    InvalidRetryReport(msg) => raise InvalidContract(msg)
+  }
+}
+
+///|
+fn validated_report_paths(
+  root : Map[String, Json],
+) -> (Int32, Array[String], Array[String]) raise RetryReportError {
   let (report_version, is_legacy) = match root.get("report_version") {
     None => (1, true)
-    Some(v) => {
-      let ver : Int32 = @json.from_json(v) catch {
-        _ => raise InvalidRetryReport("report_version must be an integer")
-      }
+    Some(_) => {
+      let ver = json_int_field(root, "report_version", "report")
       if ver == 1 {
         (1, true)
       } else if ver == 2 {
@@ -152,6 +313,11 @@ pub fn parse_retry_report(
     }
   }
 
+  if is_legacy && root.contains("metadata") {
+    raise InvalidRetryReport(
+      "a batch report with v2 metadata requires report_version 2",
+    )
+  }
   guard root.get("summary") is Some(Object(summary_obj)) else {
     raise InvalidRetryReport("batch report is missing a summary object")
   }
@@ -164,10 +330,6 @@ pub fn parse_retry_report(
   )
   let total_selected = json_int_field(summary_obj, "total_selected", "summary")
   let processed = json_int_field(summary_obj, "processed", "summary")
-  let sum_compatible = json_int_field(summary_obj, "compatible", "summary")
-  let sum_incompatible = json_int_field(summary_obj, "incompatible", "summary")
-  let sum_parse_errors = json_int_field(summary_obj, "parse_errors", "summary")
-  let sum_read_errors = json_int_field(summary_obj, "read_errors", "summary")
   let cancelled = json_bool_field(summary_obj, "cancelled", "summary")
   let complete = json_bool_field(summary_obj, "complete", "summary")
 
@@ -213,6 +375,12 @@ pub fn parse_retry_report(
     )
   }
 
+  if summary_obj.contains("empty_failed") &&
+    json_bool_field(summary_obj, "empty_failed", "summary") {
+    raise InvalidRetryReport(
+      "empty selection failure requires a full batch inspection",
+    )
+  }
   // Validate scan_errors array consistency.
   let failed_dirs : Array[String] = []
   let seen_dirs : Map[String, Bool] = Map([])
@@ -267,12 +435,26 @@ pub fn parse_retry_report(
       "contradictory summary: scan_complete=\{scan_complete} does not match scan_errors count (\{failed_dirs.length()})",
     )
   }
+  if complete && !scan_complete {
+    raise InvalidRetryReport(
+      "contradictory summary: complete=true despite directory scan failures",
+    )
+  }
   if !complete && failed_dirs.is_empty() {
     raise InvalidRetryReport(
       "historical batch report is marked incomplete with no recorded directory scan failures; run a full batch inspection instead",
     )
   }
 
+  let files = collect_failed_files(entries, Some(summary_obj))
+  (report_version, files, failed_dirs)
+}
+
+///|
+fn collect_failed_files(
+  entries : Array[Json],
+  summary : Map[String, Json]?,
+) -> Array[String] raise RetryReportError {
   // Validate every result entry and cross-check every status counter.
   let failed_files : Array[String] = []
   let seen_files : Map[String, Bool] = Map([])
@@ -321,154 +503,23 @@ pub fn parse_retry_report(
         )
     }
   }
-  if obs_compatible != sum_compatible ||
-    obs_incompatible != sum_incompatible ||
-    obs_parse != sum_parse_errors ||
-    obs_read != sum_read_errors {
-    raise InvalidRetryReport(
-      "corrupted batch report: summary status counts do not match actual results array",
+  if summary is Some(summary_obj) {
+    let sum_compatible = json_int_field(summary_obj, "compatible", "summary")
+    let sum_incompatible = json_int_field(
+      summary_obj, "incompatible", "summary",
     )
-  }
-
-  let warnings : Array[String] = []
-  let mut source_mode = "full"
-  let mut saved_filter : BatchFilter? = None
-  if is_legacy {
-    if strict_binding {
-      raise InvalidRetryReport(
-        "legacy batch report lacks contract fingerprint and policy binding; run a full batch inspection under strict mode",
-      )
-    }
-    warnings.push(
-      "legacy batch report has no contract fingerprint or policy metadata; retry results verify listed failed files only and do not establish full-directory compliance",
+    let sum_parse_errors = json_int_field(
+      summary_obj, "parse_errors", "summary",
     )
-  } else {
-    guard root.get("metadata") is Some(meta_json) else {
-      raise InvalidRetryReport("v2 batch report is missing metadata object")
-    }
-    let meta : BatchMetadata = @json.from_json(meta_json) catch {
-      err =>
-        raise InvalidRetryReport(
-          "invalid batch report metadata: \{err.to_string()}",
-        )
-    }
-    source_mode = meta.mode
-    saved_filter = Some(meta.filter)
-    let current_fp = current_contract.fingerprint()
-    if meta.contract_fingerprint != current_fp {
+    let sum_read_errors = json_int_field(summary_obj, "read_errors", "summary")
+    if obs_compatible != sum_compatible ||
+      obs_incompatible != sum_incompatible ||
+      obs_parse != sum_parse_errors ||
+      obs_read != sum_read_errors {
       raise InvalidRetryReport(
-        "contract changed since historical batch report (expected fingerprint \{meta.contract_fingerprint}, got \{current_fp}); run a full batch inspection instead",
-      )
-    }
-    if current_policy is Some(pol) && meta.policy != pol {
-      raise InvalidRetryReport(
-        "check policy changed since historical batch report; run a full batch inspection instead",
-      )
-    }
-    if current_fail_on_empty is Some(expected_fail_on_empty) &&
-      meta.fail_on_empty != expected_fail_on_empty {
-      raise InvalidRetryReport(
-        "fail_on_empty setting changed since historical batch report; run a full batch inspection instead",
+        "corrupted batch report: summary status counts do not match actual results array",
       )
     }
   }
-
-  if failed_files.is_empty() && failed_dirs.is_empty() {
-    raise InvalidRetryReport(
-      "historical batch report contains no failed files or failed directories to retry",
-    )
-  }
-
-  {
-    report_version,
-    is_legacy,
-    source_mode,
-    failed_files,
-    failed_dirs,
-    filter: saved_filter,
-    warnings,
-  }
-}
-
-///|
-/// Extract failed file paths from a previously serialized batch JSON report.
-/// Rejects cancelled, incomplete, corrupted, duplicate, or escaping-path reports.
-pub fn extract_failed_paths(report_json : String) -> Array[String] raise {
-  let content = if report_json.has_prefix("\u{feff}") {
-    report_json[1:]
-  } else {
-    report_json[:]
-  }
-  let parsed = @json.parse(content, reject_duplicate_keys=true)
-  guard parsed is Object(root) else {
-    raise InvalidContract("batch report root must be a JSON object")
-  }
-  // If summary exists, verify it is neither cancelled nor count-corrupted.
-  if root.get("summary") is Some(Object(summary_obj)) {
-    if summary_obj.get("cancelled") is Some(True) {
-      raise InvalidContract(
-        "cannot extract retry paths from a cancelled batch report",
-      )
-    }
-    if summary_obj.get("finished") is Some(False) {
-      raise InvalidContract(
-        "cannot extract retry paths from an unfinished batch report",
-      )
-    }
-    let has_scan_errors = match root.get("scan_errors") {
-      Some(Array(list)) => !list.is_empty()
-      _ => false
-    }
-    if summary_obj.get("complete") is Some(False) && !has_scan_errors {
-      raise InvalidContract(
-        "cannot extract retry paths from an incomplete batch report",
-      )
-    }
-  }
-  guard root.get("results") is Some(Array(entries)) else {
-    raise InvalidContract("batch report is missing a results array")
-  }
-  let paths : Array[String] = []
-  let seen : Map[String, Bool] = Map([])
-  for entry in entries {
-    guard entry is Object(obj) else {
-      raise InvalidContract("each batch result entry must be a JSON object")
-    }
-    guard obj.get("path") is Some(String(path)) else {
-      raise InvalidContract(
-        "batch result entry is missing string field \"path\"",
-      )
-    }
-    guard obj.get("status") is Some(String(status)) else {
-      raise InvalidContract(
-        "batch result entry is missing string field \"status\"",
-      )
-    }
-    let safe_path = validate_report_relative_path(path) catch {
-      InvalidRetryReport(msg) => raise InvalidContract(msg)
-    }
-    let failed = match status {
-      "Compatible" | "compatible" => false
-      "Incompatible"
-      | "incompatible"
-      | "ParseError"
-      | "parse_error"
-      | "ReadError"
-      | "read_error" => true
-      other =>
-        raise InvalidContract(
-          "unknown batch result status: \{Json(other).stringify()}",
-        )
-    }
-    if seen.contains(safe_path) {
-      raise InvalidContract(
-        "duplicate file path in batch report results: \{Json(safe_path).stringify()}",
-      )
-    }
-    seen[safe_path] = true
-    if failed {
-      paths.push(safe_path)
-    }
-  }
-  paths
+  failed_files
 }

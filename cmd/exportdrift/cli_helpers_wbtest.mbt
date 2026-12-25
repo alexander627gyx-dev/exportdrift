@@ -283,7 +283,7 @@ extern "js" fn create_empty_subdir(root : String, rel : String) -> String =
 ///|
 // Inject deterministic directory read/delete faults cross-platform (Windows & Linux)
 // and unconditionally restore fs methods in finally.
-// rules_json format: [{"target": "<abs path>", "op": "eacces" | "delete_on_enter"}]
+// rules_json format: [{"target": "<abs path>", "op": "eacces" | "delete_on_enter" | "stat_denied"}]
 extern "js" fn with_dir_faults(
   rules_json : String,
   invoke : () -> Unit,
@@ -296,7 +296,16 @@ extern "js" fn with_dir_faults(
   #|     op: r.op,
   #|   }));
   #|   const origReaddir = fs.readdirSync;
+  #|   const origStat = fs.statSync;
   #|   try {
+  #|     fs.statSync = (target, options) => {
+  #|       if (rules.some(r => r.op === "stat_denied" && r.target === path.resolve(String(target)))) {
+  #|         const error = new Error("EPERM: operation not permitted, stat '" + target + "'");
+  #|         error.code = "EPERM";
+  #|         throw error;
+  #|       }
+  #|       return origStat(target, options);
+  #|     };
   #|     fs.readdirSync = (targetPath, options) => {
   #|       const resolved = path.resolve(String(targetPath));
   #|       for (const rule of rules) {
@@ -314,6 +323,7 @@ extern "js" fn with_dir_faults(
   #|     };
   #|     invoke();
   #|   } finally {
+  #|     fs.statSync = origStat;
   #|     fs.readdirSync = origReaddir;
   #|   }
   #| }

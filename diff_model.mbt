@@ -207,11 +207,13 @@ pub fn ContractDiff::format_text(self : ContractDiff) -> String {
       ManualReview => "REVIEW"
       Compatible => "COMPATIBLE"
     }
-    buf.write_string("\n- [\{tag}][\{change.kind.label()}] \{change.detail}")
+    buf.write_string(
+      "\n- [\{tag}][\{change.kind.label()}] \{report_line(change.detail)}",
+    )
     if !change.fields.is_empty() {
-      buf.write_string("\n  fields: " + change.fields.join(", "))
+      buf.write_string("\n  fields: " + report_line(change.fields.join(", ")))
     }
-    buf.write_string("\n  migration: \{change.migration}")
+    buf.write_string("\n  migration: \{report_line(change.migration)}")
   }
   buf.to_string()
 }

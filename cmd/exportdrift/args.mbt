@@ -82,7 +82,13 @@ fn take_option_value(
       if next.is_empty() {
         raise CliError("empty value for \{flag}")
       }
-      if next == "--" || next.has_prefix("-") {
+      if next.has_prefix("-") {
+        // An invalid default or the next inline assignment may contain row data.
+        if flag == "--default" || next.has_prefix("--default=") {
+          raise CliError(
+            "missing value for \{flag} (use \{flag}=<value> for a value starting with a hyphen)",
+          )
+        }
         raise CliError(
           "missing value for \{flag} (got option-like token \{Json(next).stringify()}; use \{flag}=\{next} if this value is intentional)",
         )
@@ -172,17 +178,10 @@ fn parse_non_negative_int(raw : String, flag : String) -> Int32 raise CliError {
 
 ///|
 fn parse_ratio(raw : String, flag : String) -> Double raise CliError {
-  let parsed = @json.parse(raw) catch {
-    _ =>
+  @drift.CheckPolicy::parse_match_ratio(raw) catch {
+    @drift.InvalidPolicy(reason) =>
       raise CliError(
-        "invalid \{flag} value \{Json(raw).stringify()}: expected number between 0 and 1",
-      )
-  }
-  match parsed {
-    Number(v, ..) if !v.is_nan() && v >= 0.0 && v <= 1.0 => v
-    _ =>
-      raise CliError(
-        "invalid \{flag} value \{Json(raw).stringify()}: expected number between 0 and 1",
+        "invalid \{flag} value \{Json(raw).stringify()}: \{reason}",
       )
   }
 }
@@ -293,4 +292,13 @@ fn PolicyBuilder::build_for_normalize(
   self : PolicyBuilder,
 ) -> (@drift.ContractParseOptions, @drift.CheckPolicy) raise CliError {
   self.build_with_base(@drift.CheckPolicy::normalize_default())
+}
+
+///|
+fn path_for_text(path : String) -> String {
+  if path.any(ch => ch.to_int() < 0x20) {
+    Json(path).stringify()
+  } else {
+    path
+  }
 }

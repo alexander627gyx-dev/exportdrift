@@ -461,3 +461,185 @@ test "CsvNormalizer enforces header/record limits and rejects reuse after close"
     _ => fail("expected closed error after cancel")
   }
 }
+
+///|
+test "cancelling from the last output callback cannot report success" {
+  let prepared = normalize_contract()
+  for value in ["a", "a".repeat(65536)] {
+    let writer = @exportdrift.CsvNormalizer::new(prepared)
+    let token = @exportdrift.CancellationToken::new()
+    let result = Ok(
+      writer.feed(
+        "transaction_id,amount,settled_at\n\{value},2,d",
+        eof=true,
+        _ => token.cancel(),
+        cancel=token,
+      ),
+    ) catch {
+      err => Err(err)
+    }
+    assert_true(result is Err(@exportdrift.Cancelled(1)))
+  }
+}
+
+///|
+test "single empty values remain explicit records after dropping extras" {
+  let source = {
+    ..@exportdrift.snapshot_header(["id"], Comma),
+    allow_extra: true,
+  }
+  let prepared = @exportdrift.PreparedContract::parse(
+    source.to_json().stringify(),
+  )
+  let (csv, stats) = prepared.normalize_csv("id,extra\n,1\n\"\",2\n3,4")
+  assert_eq(csv, "id\n\"\"\n\"\"\n3\n")
+  assert_eq(stats.data_rows, 3)
+  assert_eq(prepared.normalize_csv(csv).0, csv)
+  assert_eq(@exportdrift.format_csv_record([""], Comma), "\"\"")
+}
+
+///|
+test "streaming defaults are fixed at construction even before the header completes" {
+  let defaults : Map[String, String] = Map([("note", "original")])
+  let writer = @exportdrift.CsvNormalizer::new(normalize_contract(), options={
+    ..@exportdrift.NormalizeOptions::default(),
+    defaults,
+  })
+  let out = StringBuilder()
+  writer.feed("transaction_id,amount,", s => out.write_string(s))
+  defaults["note"] = "changed"
+  writer.feed("settled_at\nT,7,d", eof=true, s => out.write_string(s))
+  assert_eq(
+    out.to_string(),
+    "transaction_id,amount,settled_at,note\nT,7,d,original\n",
+  )
+}
+
+///|
+test "mutating returned stats cannot alter the stream's counters or warnings" {
+  let writer = @exportdrift.CsvNormalizer::new(normalize_contract())
+  writer.feed("transaction_id,amount,settled_at\n", _ => ())
+  let first = writer.stats()
+  first.output_headers.clear()
+  first.warnings.push("external")
+  writer.feed("T,2,d", eof=true, _ => ())
+  let last = writer.stats()
+  assert_eq(last.output_columns, 4)
+  assert_eq(last.output_headers, [
+    "transaction_id", "amount", "settled_at", "note",
+  ])
+  assert_true(last.warnings.is_empty())
+  assert_eq(last.data_rows, 1)
+}
+
+///|
+test "CSV stream cannot append records after EOF or recover partial fields after a syntax error" {
+  for input in ["id\nok", "id\nbad\"quote"] {
+    let parser = @exportdrift.CsvStreamParser::new(Comma)
+    let rows = []
+    let first = Ok(
+      parser.feed(input, eof=true, (_, _, fields) => rows.push(fields)),
+    ) catch {
+      e => Err(e)
+    }
+    assert_eq(first is Ok(_), input == "id\nok")
+    let count = rows.length()
+    let appended = Ok(
+      parser.feed("more\n", eof=true, (_, _, fields) => rows.push(fields)),
+    ) catch {
+      e => Err(e)
+    }
+    assert_true(appended is Err(_))
+    assert_eq(rows.length(), count)
+  }
+}
+
+///|
+test "normalizer never flushes stale buffered rows after failed or cancelled input" {
+  let prepared = normalize_contract()
+  for cancel in [false, true] {
+    let writer = @exportdrift.CsvNormalizer::new(prepared)
+    let out = StringBuilder()
+    writer.feed("transaction_id,amount,settled_at\nA,1,d\n", s => {
+      out.write_string(s)
+    })
+    let token = @exportdrift.CancellationToken::new()
+    if cancel {
+      token.cancel()
+    }
+    let failed = Ok(
+      writer.feed("broken\n", s => out.write_string(s), cancel=token),
+    ) catch {
+      e => Err(e)
+    }
+    assert_true(failed is Err(_))
+    let retry = Ok(writer.feed("", eof=true, s => out.write_string(s))) catch {
+      e => Err(e)
+    }
+    assert_true(retry is Err(_))
+    assert_eq(out.to_string(), "")
+  }
+}
+
+///|
+test "an output callback cannot reenter feed or append after successful normalization" {
+  let writer = @exportdrift.CsvNormalizer::new(normalize_contract())
+  let mut blocked = false
+  let out = StringBuilder()
+  writer.feed("transaction_id,amount,settled_at\nA,1,d", eof=true, chunk => {
+    out.write_string(chunk)
+    let attempt = Ok(writer.feed("injected,2,d\n", _ => ())) catch {
+      e => Err(e)
+    }
+    blocked = attempt is Err(_)
+  })
+  assert_true(blocked)
+  let appended = Ok(
+    writer.feed("extra,3,d", eof=true, s => out.write_string(s)),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(appended is Err(_))
+  assert_eq(writer.stats().data_rows, 1)
+  assert_eq(out.to_string(), "transaction_id,amount,settled_at,note\nA,1,d,\n")
+}
+
+///|
+test "normalizer refuses NUL defaults before any output and never echoes the value" {
+  let prepared = normalize_contract()
+  let options = {
+    ..@exportdrift.NormalizeOptions::default(),
+    defaults: Map([("note", "private-marker\u{0}value")]),
+  }
+  let result = Ok(@exportdrift.CsvNormalizer::new(prepared, options~)) catch {
+    err => Err(err)
+  }
+  guard result is Err(err) else { fail("invalid default accepted") }
+  assert_true(err.description().contains("NUL"))
+  assert_true(err.description().contains("note"))
+  assert_false(err.description().contains("private-marker"))
+}
+
+///|
+test "multiline byte limit errors point to the actual character across chunks" {
+  for header in [true, false] {
+    let parser = @exportdrift.CsvStreamParser::new(
+      Comma,
+      header_limit=if header { Some(4) } else { None },
+      record_limit=Some(6),
+    )
+    if !header {
+      parser.feed("id\r\n", (_, _, _) => ())
+    }
+    parser.feed("\"x\r", (_, _, _) => ())
+    let result = Ok(parser.feed("\n中\"", eof=true, (_, _, _) => ())) catch {
+      e => Err(e)
+    }
+    guard result is Err(@exportdrift.SyntaxError(record, line, column, _)) else {
+      fail("expected a byte limit error")
+    }
+    assert_eq(record, if header { 1 } else { 2 })
+    assert_eq(line, record + 1)
+    assert_eq(column, 1)
+  }
+}

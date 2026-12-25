@@ -205,6 +205,8 @@ fn has_edge_whitespace(name : String) -> Bool {
 ///|
 fn closest_known_key(key : String, known : Array[String]) -> (String, Int32)? {
   let norm_key = normalize_identifier(key)
+  let raw_chars = key.to_array()
+  let norm_chars = norm_key.to_array()
   let mut best_name = ""
   let mut best_dist = 999
   for candidate in known {
@@ -212,8 +214,8 @@ fn closest_known_key(key : String, known : Array[String]) -> (String, Int32)? {
     if norm_key == norm_cand && !norm_key.is_empty() {
       return Some((candidate, 0))
     }
-    let d1 = levenshtein_distance(key, candidate)
-    let d2 = levenshtein_distance(norm_key, norm_cand)
+    let d1 = bounded_distance(raw_chars, candidate.to_array(), 2)
+    let d2 = bounded_distance(norm_chars, norm_cand.to_array(), 2)
     let d = if d1 < d2 { d1 } else { d2 }
     if d < best_dist {
       best_dist = d
@@ -371,24 +373,9 @@ fn inspect_contract_semantics(
 /// Parse and audit a contract JSON document, returning all non-fatal and strict
 /// diagnostics (unknown fields, typos, invisible chars, edge whitespace, loose risk).
 pub fn audit_contract_json(input : String) -> Array[ContractDiagnostic] raise {
-  let content = if input.has_prefix("\u{feff}") { input[1:] } else { input[:] }
-  let json = @json.parse(
-    content,
-    reject_duplicate_keys=true,
-    preserve_number_repr=true,
-  )
+  let json = decode_contract_document(input)
   let diagnostics : Array[ContractDiagnostic] = []
   inspect_contract_json_keys(json, diagnostics)
-  // Normalize exact version 1 representation before typed decode.
-  if json is Object(fields) &&
-    fields.get("version") is Some(Number(value, repr=Some(number))) {
-    let exact = version_is_one(number)
-    if exact && value != 1.0 {
-      fields["version"] = Json(1)
-    } else if !exact && value == 1.0 {
-      raise InvalidContract("only contract version 1 is supported")
-    }
-  }
   let contract : Contract = @json.from_json(json)
   ignore(contract.prepare())
   inspect_contract_semantics(contract, diagnostics)
@@ -495,7 +482,7 @@ fn apply_policy_checks(
   // 3. Minimum matched column ratio threshold.
   if policy.min_match_ratio is Some(min_ratio) && total_declared > 0 {
     let ratio = matched.to_double() / total_declared.to_double()
-    if ratio + 0.000000000001 < min_ratio {
+    if ratio < min_ratio {
       issues.push({
         code: "min_match_ratio",
         name: "\{matched}/\{total_declared} (< \{min_ratio})",
@@ -554,4 +541,61 @@ fn apply_policy_checks(
     mapping: base.mapping,
     issues,
   }
+}
+
+///|
+/// Parse a JSON match threshold without allowing out-of-range values to
+/// round to one or a non-zero threshold to underflow to zero.
+pub fn CheckPolicy::parse_match_ratio(raw : String) -> Double raise PolicyError {
+  let reason = "expected number between 0 and 1"
+  let parsed = @json.parse(raw, preserve_number_repr=true) catch {
+    _ => raise InvalidPolicy(reason)
+  }
+  guard parsed is Number(value, repr=Some(number)) else {
+    raise InvalidPolicy(reason)
+  }
+  if compare_json_uint(number, 0) == 0 {
+    return 0.0
+  }
+  let upper = compare_json_uint(number, 1)
+  if upper == 0 {
+    return 1.0
+  }
+  if upper > 0 || number.has_prefix("-") || !(value > 0.0 && value <= 1.0) {
+    raise InvalidPolicy(reason)
+  }
+  value
+}
+
+///|
+// Render untrusted fields separately so layout newlines remain intact.
+// JSON and the original report continue to contain the exact input.
+fn report_line(text : String) -> String {
+  fn escape(ch : Char) -> Bool {
+    let c = ch.to_int()
+    c < 0x20 ||
+    (c >= 0x7f && c <= 0x9f) ||
+    c == 0x061c ||
+    c == 0x200e ||
+    c == 0x200f ||
+    (c >= 0x2028 && c <= 0x202e) ||
+    (c >= 0x2066 && c <= 0x2069)
+  }
+  if !text.any(escape) {
+    return text
+  }
+  let buf = StringBuilder()
+  for ch in text {
+    match ch {
+      '\n' => buf.write_string("\\n")
+      '\r' => buf.write_string("\\r")
+      '\t' => buf.write_string("\\t")
+      _ if escape(ch) => {
+        buf.write_string("\\u")
+        buf.write_string(ch.to_int().to_string(radix=16).pad_start(4, '0'))
+      }
+      _ => buf.write_char(ch)
+    }
+  }
+  buf.to_string()
 }

@@ -77,7 +77,10 @@ test "version stays exact beyond the floating point parser's exponent cap" {
 
 ///|
 test "version rejects zero, negative numbers and large exponent shifts" {
-  for literal in ["0", "-0", "-1", "1e-1", "0e123", "10e+1", "1e99999999"] {
+  for
+    literal in [
+      "0", "-0", "-1", "1e-1", "0e123", "10e+1", "1e99999999", "1e2147483648", "1e-2147483649",
+    ] {
     let result = Ok(@exportdrift.parse_contract(versioned_contract(literal))) catch {
       e => Err(e)
     }
@@ -189,4 +192,36 @@ test "contract validation rejects NUL in an alias after a Unicode scalar" {
   assert_eq(
     message, "column names and aliases must not contain NUL (column 1, alias 1)",
   )
+}
+
+///|
+test "prepared contract snapshots isolate nested aliases and column replacement" {
+  let original = versioned_contract("1").replace(old="[]", new="[\"key\"]")
+  let prepared = @exportdrift.PreparedContract::parse(original)
+  let before = prepared.fingerprint()
+  let snapshot = prepared.contract()
+  snapshot.columns[0].aliases.push("added")
+  assert_eq(prepared.contract().columns[0].aliases, ["key"])
+  snapshot.columns[0] = { name: "changed", required: false, aliases: [], }
+  assert_eq(prepared.fingerprint(), before)
+  assert_eq(prepared.check_header(["key"]).mapping[0].name, "id")
+  assert_eq(prepared.reorder_csv("key\n42"), "id\r\n42\r\n")
+}
+
+///|
+test "contract audit reports unsupported versions before looking for v1 columns" {
+  for version in ["2", "20e-1", "1.0000000000000001"] {
+    let result = Ok(
+      @exportdrift.audit_contract_json("{\"version\":\{version},\"fields\":[]}"),
+    ) catch {
+      e => Err(e)
+    }
+    assert_true(
+      result
+      is Err(
+        @exportdrift.InvalidContract("only contract version 1 is supported"),
+      ),
+    )
+  }
+  ignore(@exportdrift.audit_contract_json(versioned_contract("0.01e2")))
 }

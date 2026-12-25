@@ -252,15 +252,9 @@ extern "js" fn node_scan_directory(
   csv_only : Bool,
 ) -> String =
   #| (root, subDirsJson, csvOnly) => {
-  #|   const sanitize = (msg) => {
-  #|     let text = String(msg).replace(/[\u0000-\u001f]/g, ch => JSON.stringify(ch).slice(1, -1));
-  #|     if (root && root.length > 0) {
-  #|       text = text.split(root).join("<root>");
-  #|       const fwd = root.replace(/\\/g, "/");
-  #|       if (fwd !== root) text = text.split(fwd).join("<root>");
-  #|     }
-  #|     return text;
-  #|   };
+  #|   // Native messages can contain absolute paths with normalized separators
+  #|   // or dot segments. Reports already carry the relative path separately.
+  #|   const reason = error => error.code || "filesystem error";
   #|   try {
   #|     if (typeof process.getBuiltinModule !== "function") {
   #|       throw Error("ExportDrift requires Node.js 22.4 or newer");
@@ -277,7 +271,7 @@ extern "js" fn node_scan_directory(
   #|           error: "",
   #|           files: [],
   #|           read_errors: {},
-  #|           scan_errors: [{ path: ".", kind: "root_read_error", error: sanitize(error.message) }],
+  #|           scan_errors: [{ path: ".", kind: "root_read_error", error: reason(error) }],
   #|         });
   #|       }
   #|       throw error;
@@ -291,7 +285,7 @@ extern "js" fn node_scan_directory(
   #|     const recordScanError = (relKey, kind, error) => {
   #|       if (seenScanDirs.has(relKey)) return;
   #|       seenScanDirs.add(relKey);
-  #|       scanErrors.push({ path: relKey, kind, error: sanitize(error.message) });
+  #|       scanErrors.push({ path: relKey, kind, error: reason(error) });
   #|     };
   #|     function walk(absDir, relPrefix) {
   #|       let entries;
@@ -329,7 +323,7 @@ extern "js" fn node_scan_directory(
   #|               seenFiles.add(rel);
   #|               files.push(rel);
   #|             }
-  #|             readErrors[rel] = sanitize(error.message);
+  #|             readErrors[rel] = reason(error);
   #|           }
   #|         }
   #|       }
@@ -350,7 +344,8 @@ extern "js" fn node_scan_directory(
   #|     files.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   #|     return JSON.stringify({ error: "", files, read_errors: readErrors, scan_errors: scanErrors });
   #|   } catch (error) {
-  #|     return JSON.stringify({ error: sanitize(error.message), files: [], read_errors: {}, scan_errors: [] });
+  #|     const message = String(error.message).replace(/[\u0000-\u001f]/g, ch => JSON.stringify(ch).slice(1, -1));
+  #|     return JSON.stringify({ error: message, files: [], read_errors: {}, scan_errors: [] });
   #|   }
   #| }
 
@@ -389,7 +384,7 @@ extern "js" fn node_verify_directory(root : String) -> String =
   #|     const code = error && error.code ? error.code : "";
   #|     const msg = sanitize(error && error.message ? error.message : String(error));
   #|     if (code === "EACCES" || code === "EPERM") {
-  #|       return "EACCES:" + msg;
+  #|       return code;
   #|     }
   #|     return msg;
   #|   }
@@ -400,8 +395,8 @@ fn verify_directory_root(root : String) -> @drift.ScanError? raise CliError {
   let err = node_verify_directory(root)
   if err.is_empty() {
     None
-  } else if err.has_prefix("EACCES:") {
-    Some({ path: ".", kind: "root_read_error", error: err[7:].to_owned(), })
+  } else if err == "EACCES" || err == "EPERM" {
+    Some({ path: ".", kind: "root_read_error", error: err, })
   } else {
     raise CliError("Directory \{Json(root).stringify()}: \{err}")
   }
@@ -442,7 +437,7 @@ fn read_retry_plan(
   policy : @drift.CheckPolicy,
   strict_binding : Bool,
   fail_on_empty~ : Bool? = None,
-) -> @drift.RetryPlan raise CliError {
+) -> (@drift.RetryPlan, @drift.BatchOptions) raise CliError {
   let label = Json(path).stringify()
   let max_mib = 16
   let res = unpack(node_read_utf8_limited(path, max_mib * 1024 * 1024)) catch {
@@ -451,7 +446,7 @@ fn read_retry_plan(
   if !res.eof() {
     raise CliError("Batch report \{label}: report exceeds \{max_mib} MiB")
   }
-  @drift.parse_retry_report(
+  @drift.parse_retry_report_with_options(
     res.text(),
     contract,
     current_policy=Some(policy),

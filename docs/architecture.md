@@ -51,7 +51,7 @@ scripts/ & examples/integrations/ (external verification & ecosystem adapters)
 
 1. **轻量巡检、双向绑定与无损重排（0.7.0）**：在 `operations.mbt` 提供 `scan --failures-only` 轻量汇总、在 `bindings.mbt` 提供双向规范字段绑定检查（`diff --both`）并特判单列封闭契约 `optional -> required` 语义、在 `reorder.mbt` 提供保留额外列的流式无损重排 `CsvReorderer`；统一修复首列规范名以 `U+FEFF` 开头时的往返边界。
 2. **硬链接原子发布与统一错误脱敏（0.7.0 / 0.7.3）**：所有文件写出收敛为独占暂存 + `fsync` + `fs.linkSync` 硬链接原子发布，拒绝并发覆盖并将 `EEXIST` 显式映射为友好拒绝提示；在 `node_write_new_file`、`node_read_utf8_limited`、`node_verify_directory`、`node_stream_normalize` 中统一脱敏目标/输入/暂存/用户主目录路径与控制字符。
-3. **流式标准化上限与防重入守卫（0.7.3）**：为 `CsvStreamParser` 增加轻量 UTF-8 字节计数与可选 `header_limit` / `record_limit`，`CsvNormalizer::new` 默认启用 `65536` 字节表头上限与 `16 MiB` 单记录上限；同时借助 `errdefer` 与 `closed` 状态保证 EOF、错误或取消后拒绝重入 `feed`。
+3. **流式标准化上限与防重入守卫（0.7.3）**：为 `CsvStreamParser` 增加轻量 UTF-8 字节计数与可选 `header_limit` / `record_limit`，`CsvNormalizer::new` 默认启用 `65536` 字节表头上限与 `16 MiB` 单记录上限；解析和输出回调执行期间保持流关闭，仅在非末尾分块成功处理后重新开放，防止嵌套调用和结束后重复写出。
 4. **重试策略绑定完善（0.7.3）**：`parse_retry_report` 新增 `current_fail_on_empty` 校验，CLI 传入实际生效的 `opts.fail_on_empty || opts.policy.strict`，防止空任务策略变更后复用旧报告。
 
 ## 终审前专项安全与健全性加固（0.6.0）

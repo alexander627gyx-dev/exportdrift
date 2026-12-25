@@ -176,30 +176,24 @@ fn run_batch_with_cancel(
   let separator = contract.separator()
   let mut read_errors : Map[String, String] = Map([])
   let mut scan_errors : Array[@drift.ScanError] = []
-  let mut batch_mode = "full"
-  let mut saved_metadata_filter : @drift.BatchFilter? = None
+  let mut batch_opts = @drift.BatchOptions::default()
   let (paths, filter) = match opts.retry_from {
     Some(report_path) => {
-      batch_mode = "retry"
-      let plan = read_retry_plan(
+      let (plan, retry_opts) = read_retry_plan(
         report_path,
         contract,
         opts.policy,
         opts.policy.strict,
         fail_on_empty=Some(opts.fail_on_empty || opts.policy.strict),
       )
-      let pass_all : @drift.BatchFilter = {
-        extensions: [],
-        include_names: [],
-        exclude_names: [],
-        include_paths: [],
-        exclude_paths: [],
-      }
+      batch_opts = retry_opts
+      // Select once after merging so discovery counts and empty reasons
+      // include files excluded by the original filter. Legacy file-only
+      // reports have no filter and can list non-CSV paths.
       let effective_filter = match plan.filter {
         Some(f) => f
-        None => @drift.BatchFilter::default()
+        None => { ..@drift.BatchFilter::default(), extensions: [], }
       }
-      saved_metadata_filter = plan.filter
       let combined : Array[String] = []
       let seen_paths : Map[String, Bool] = Map([])
       for p in plan.failed_files {
@@ -213,7 +207,7 @@ fn run_batch_with_cancel(
         read_errors = rescan.read_errors
         scan_errors = rescan.scan_errors
         for p in rescan.files {
-          if effective_filter.matches_path(p) && !seen_paths.contains(p) {
+          if !seen_paths.contains(p) {
             seen_paths[p] = true
             combined.push(p)
           }
@@ -223,7 +217,7 @@ fn run_batch_with_cancel(
         scan_errors = [root_err]
       }
       combined.sort_by(cli_lex_compare)
-      (combined, pass_all)
+      (combined, effective_filter)
     }
     None => {
       let scanned = scan_directory(opts.dir_path)
@@ -240,12 +234,11 @@ fn run_batch_with_cancel(
     }
   }
 
-  let batch_opts : @drift.BatchOptions = {
-    fail_on_empty: opts.fail_on_empty || opts.policy.strict,
-    mode: batch_mode,
+  if opts.fail_on_empty {
+    batch_opts = { ..batch_opts, fail_on_empty: true, }
   }
   let uninstall = node_install_cancel_hook(() => cancel.cancel())
-  let raw_report = contract.check_batch_with_options(
+  let report = contract.check_batch_with_options(
     paths,
     fn(rel_path) {
       if read_errors.get(rel_path) is Some(scan_err) {
@@ -260,7 +253,9 @@ fn run_batch_with_cancel(
     options=batch_opts,
     on_progress=fn(ev) {
       if opts.show_progress {
-        stderr("[\{ev.processed}/\{ev.total}] \{ev.status.label()} \{ev.path}")
+        stderr(
+          "[\{ev.processed}/\{ev.total}] \{ev.status.label()} \{path_for_text(ev.path)}",
+        )
       }
     },
     cancel~,
@@ -271,15 +266,6 @@ fn run_batch_with_cancel(
     }
   }
   uninstall()
-
-  let report = match saved_metadata_filter {
-    Some(orig_filter) =>
-      {
-        ..raw_report,
-        metadata: { ..raw_report.metadata, filter: orig_filter, },
-      }
-    None => raw_report
-  }
 
   // Only execution cancellation aborts without writing a report (exit 2).
   // Completed runs with directory scan errors or empty-task failure emit an

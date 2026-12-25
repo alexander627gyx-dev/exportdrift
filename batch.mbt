@@ -343,25 +343,7 @@ pub fn PreparedContract::recheck_failed_with_policy(
   cancel~ : CancellationToken = CancellationToken::new(),
 ) -> BatchReport raise PolicyError {
   policy.validate()
-  let failed = previous.failed_paths()
-  let pass_all : BatchFilter = {
-    extensions: [],
-    include_names: [],
-    exclude_names: [],
-    include_paths: [],
-    exclude_paths: [],
-  }
-  self.run_batch_internal(
-    failed,
-    loader,
-    policy,
-    true,
-    pass_all,
-    previous.scan_errors,
-    { fail_on_empty: policy.strict, mode: "retry", },
-    on_progress,
-    cancel,
-  )
+  self.retry_files(previous, loader, policy, on_progress, cancel)
 }
 
 ///|
@@ -392,7 +374,9 @@ pub fn PreparedContract::check_batch(
 
 ///|
 /// Recheck only the failed files from a previous batch report without applying
-/// directory filters a second time.
+/// directory filters a second time. Keep the original policy unless explicitly
+/// overridden with recheck_failed_with_policy. Cancelled, unfinished and
+/// empty-failed reports are returned unchanged and require a full scan.
 pub fn PreparedContract::recheck_failed(
   self : PreparedContract,
   previous : BatchReport,
@@ -400,22 +384,10 @@ pub fn PreparedContract::recheck_failed(
   on_progress~ : (BatchProgress) -> Unit = _ => (),
   cancel~ : CancellationToken = CancellationToken::new(),
 ) -> BatchReport {
-  let failed = previous.failed_paths()
-  let pass_all : BatchFilter = {
-    extensions: [],
-    include_names: [],
-    exclude_names: [],
-    include_paths: [],
-    exclude_paths: [],
-  }
-  self.run_batch_internal(
-    failed,
+  self.retry_files(
+    previous,
     loader,
-    CheckPolicy::default(),
-    false,
-    pass_all,
-    previous.scan_errors,
-    { fail_on_empty: false, mode: "retry", },
+    previous.metadata.policy,
     on_progress,
     cancel,
   )
@@ -434,19 +406,19 @@ fn PreparedContract::run_batch_internal(
   on_progress : (BatchProgress) -> Unit,
   cancel : CancellationToken,
 ) -> BatchReport {
+  // Capture selection before a loader or progress callback can change it.
+  let filter = filter.snapshot()
   let scan_errors = normalize_scan_errors(raw_scan_errors)
   let selected : Array[String] = []
   let mut any_matching_ext = false
+  let matcher = filter.compile()
   for path in paths {
-    let norm = normalize_batch_path(path)
-    let segs = split_path_segments(norm)
-    if !segs.is_empty() &&
-      has_matching_extension(segs[segs.length() - 1], filter.extensions) {
-      any_matching_ext = true
+    match matcher.select_path(path) {
+      ExtensionMismatch => continue
+      FilteredOut => ()
+      Selected => selected.push(path)
     }
-    if filter.matches_path(path) {
-      selected.push(path)
-    }
+    any_matching_ext = true
   }
   let total_discovered = paths.length()
   let total_selected = selected.length()
@@ -606,14 +578,18 @@ pub fn BatchReport::format_text(self : BatchReport) -> String {
       Some(r) => r
       None => "empty"
     }
-    buf.write_string("\{scope_tag} FAILED (no files selected: \{why})\n")
+    buf.write_string(
+      "\{scope_tag} FAILED (no files selected: \{report_line(why)})\n",
+    )
   } else if self.all_compatible() {
     if s.total_selected == 0 {
       let why = match s.empty_reason {
         Some(r) => r
         None => "empty"
       }
-      buf.write_string("\{scope_tag} COMPLETED (0 files selected: \{why})\n")
+      buf.write_string(
+        "\{scope_tag} COMPLETED (0 files selected: \{report_line(why)})\n",
+      )
     } else if is_retry {
       buf.write_string(
         "Batch retry PASSED (failed subset only; does not replace full directory scan)\n",
@@ -630,7 +606,9 @@ pub fn BatchReport::format_text(self : BatchReport) -> String {
   if !self.scan_errors.is_empty() {
     buf.write_string("\n\n[DirectoryScanError] (\{self.scan_errors.length()})")
     for err in self.scan_errors {
-      buf.write_string("\n  - \{err.path} [\{err.kind}]: \{err.error}")
+      buf.write_string(
+        "\n  - \{report_line(err.path)} [\{report_line(err.kind)}]: \{report_line(err.error)}",
+      )
     }
   }
   let groups : Array[(String, BatchStatus)] = [
@@ -647,7 +625,7 @@ pub fn BatchReport::format_text(self : BatchReport) -> String {
     }
     buf.write_string("\n\n[\{heading}] (\{matched.length()})")
     for item in matched {
-      buf.write_string("\n  - \{item.path}")
+      buf.write_string("\n  - \{report_line(item.path)}")
       match item.status {
         Compatible => ()
         Incompatible =>
@@ -656,15 +634,47 @@ pub fn BatchReport::format_text(self : BatchReport) -> String {
               .filter(fn(issue) { issue.blocking })
               .map(fn(issue) { issue.code })
             if !codes.is_empty() {
-              buf.write_string(": " + codes.join(", "))
+              buf.write_string(": " + report_line(codes.join(", ")))
             }
           }
         ParseError | ReadError =>
           if item.error is Some(msg) {
-            buf.write_string(": \{msg}")
+            buf.write_string(": \{report_line(msg)}")
           }
       }
     }
   }
   buf.to_string()
+}
+
+///|
+fn PreparedContract::retry_files(
+  self : PreparedContract,
+  previous : BatchReport,
+  loader : (String) -> BatchInput,
+  policy : CheckPolicy,
+  on_progress : (BatchProgress) -> Unit,
+  cancel : CancellationToken,
+) -> BatchReport {
+  // Unvisited paths and failed empty selections require a new full scan.
+  if previous.summary.cancelled ||
+    !previous.summary.finished ||
+    previous.summary.empty_failed {
+    return previous
+  }
+  let original_filter = previous.metadata.filter.snapshot()
+  let pass_all = { ..BatchFilter::default(), extensions: [], }
+  let retry = self.run_batch_internal(
+    previous.failed_paths(),
+    loader,
+    policy,
+    true,
+    pass_all,
+    previous.scan_errors,
+    { fail_on_empty: previous.metadata.fail_on_empty, mode: "retry", },
+    on_progress,
+    cancel,
+  )
+  // A later directory rescan must still apply the original selection.
+  { ..retry, metadata: { ..retry.metadata, filter: original_filter, }, }
 }

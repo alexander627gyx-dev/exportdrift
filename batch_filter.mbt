@@ -70,14 +70,19 @@ pub fn normalize_batch_path(path : String) -> String {
       prev_slash = false
     }
   }
-  let mut text = replaced.to_string()
-  while text.has_prefix("./") {
-    text = text[2:].to_owned()
+  let text = replaced.to_string()
+  let mut start = 0
+  while text[start:].has_prefix("./") {
+    start += 2
   }
-  while text.has_prefix("/") {
-    text = text[1:].to_owned()
+  if text[start:].has_prefix("/") {
+    start += 1
   }
-  text
+  if start == 0 {
+    text
+  } else {
+    text[start:].to_owned()
+  }
 }
 
 ///|
@@ -107,127 +112,152 @@ fn split_path_segments(path : String) -> Array[String] {
 }
 
 ///|
-/// Polynomial-time single-segment glob matching (`*` and `?`, no backtracking).
-fn match_segment_glob(pattern : String, text : String) -> Bool {
-  let pat = pattern.to_array()
-  let chars = text.to_array()
-  let m = pat.length()
-  let mut dp = FixedArray::make(m + 1, false)
-  dp[0] = true
-  for j = 0; j < m; j = j + 1 {
-    if dp[j] && pat[j] == '*' {
-      dp[j + 1] = true
-    }
+fn match_segment_glob(pattern : SegmentGlob, text : String) -> Bool {
+  match pattern {
+    Literal(name) => name == text
+    Recursive => true
+    Wildcard(chars) =>
+      match_glob(chars, text.iter(), c => c == '*', (c, ch) => {
+        c == '?' || c == ch
+      })
   }
-  for ch in chars {
-    let next = FixedArray::make(m + 1, false)
-    for j = 0; j < m; j = j + 1 {
-      if !dp[j] {
-        continue
-      }
-      if pat[j] == '*' {
-        next[j] = true
-      } else if pat[j] == '?' || pat[j] == ch {
-        next[j + 1] = true
-      }
-    }
-    for j = 0; j < m; j = j + 1 {
-      if next[j] && pat[j] == '*' {
-        next[j + 1] = true
-      }
-    }
-    dp = next
-  }
-  dp[m]
 }
 
 ///|
-/// Polynomial-time path glob matching supporting `*`, `?`, and `**` across directories.
-fn match_path_glob(pattern : String, path : String) -> Bool {
-  let pat_segs = split_path_segments(pattern)
-  let path_segs = split_path_segments(path)
-  let m = pat_segs.length()
-  let mut dp = FixedArray::make(m + 1, false)
-  dp[0] = true
-  for j = 0; j < m; j = j + 1 {
-    if dp[j] && pat_segs[j] == "**" {
-      dp[j + 1] = true
-    }
-  }
-  for seg in path_segs {
-    let next = FixedArray::make(m + 1, false)
-    for j = 0; j < m; j = j + 1 {
-      if !dp[j] {
-        continue
-      }
-      if pat_segs[j] == "**" {
-        next[j] = true
-      } else if match_segment_glob(pat_segs[j], seg) {
-        next[j + 1] = true
-      }
-    }
-    for j = 0; j < m; j = j + 1 {
-      if next[j] && pat_segs[j] == "**" {
-        next[j + 1] = true
-      }
-    }
-    dp = next
-  }
-  dp[m]
-}
-
-///|
-fn has_matching_extension(
-  file_name : String,
-  extensions : Array[String],
-) -> Bool {
-  if extensions.is_empty() {
-    return true
-  }
-  let lowered = to_ascii_lowercase(file_name)
-  for raw_ext in extensions {
-    if raw_ext.is_empty() {
-      continue
-    }
-    let normalized = to_ascii_lowercase(
-      if raw_ext.has_prefix(".") {
-        raw_ext
-      } else {
-        "." + raw_ext
-      },
-    )
-    if lowered.has_suffix(normalized) {
-      return true
-    }
-  }
-  false
+fn match_path_glob(pattern : Array[SegmentGlob], path : Array[String]) -> Bool {
+  match_glob(
+    pattern,
+    path.iter(),
+    token => token is Recursive,
+    match_segment_glob,
+  )
 }
 
 ///|
 /// Check whether a candidate relative path satisfies all filter criteria.
 pub fn BatchFilter::matches_path(self : BatchFilter, path : String) -> Bool {
-  let normalized = normalize_batch_path(path)
-  let segs = split_path_segments(normalized)
-  if segs.is_empty() {
-    return false
+  self.compile().select_path(path) is Selected
+}
+
+///|
+fn BatchFilter::snapshot(self : BatchFilter) -> BatchFilter {
+  {
+    extensions: self.extensions.copy(),
+    include_names: self.include_names.copy(),
+    exclude_names: self.exclude_names.copy(),
+    include_paths: self.include_paths.copy(),
+    exclude_paths: self.exclude_paths.copy(),
   }
-  let file_name = segs[segs.length() - 1]
-  if !has_matching_extension(file_name, self.extensions) {
-    return false
+}
+
+///|
+priv enum SegmentGlob {
+  Literal(String)
+  Wildcard(Array[Char])
+  Recursive
+}
+
+///|
+fn compile_segment(pattern : String) -> SegmentGlob {
+  if pattern == "**" {
+    Recursive
+  } else if pattern.contains("*") || pattern.contains("?") {
+    Wildcard(pattern.to_array())
+  } else {
+    Literal(pattern)
   }
-  if !self.include_names.is_empty() &&
-    !self.include_names.any(fn(pat) { match_segment_glob(pat, file_name) }) {
-    return false
+}
+
+///|
+// A single DP row suffices for both character (*) and directory (**) globs.
+// A star either matches zero items (left) or absorbs one more (above).
+fn[T, U] match_glob(
+  pattern : Array[T],
+  input : Iter[U],
+  star : (T) -> Bool,
+  matches : (T, U) -> Bool,
+) -> Bool {
+  let row = FixedArray::make(pattern.length() + 1, false)
+  row[0] = true
+  for j, token in pattern {
+    row[j + 1] = row[j] && star(token)
   }
-  if self.exclude_names.any(fn(pat) { match_segment_glob(pat, file_name) }) {
-    return false
+  for item in input {
+    let mut diagonal = row[0]
+    row[0] = false
+    for j, token in pattern {
+      let above = row[j + 1]
+      row[j + 1] = if star(token) {
+        row[j] || above
+      } else {
+        diagonal && matches(token, item)
+      }
+      diagonal = above
+    }
   }
-  if !self.include_paths.is_empty() &&
-    !self.include_paths.any(fn(pat) { match_path_glob(pat, normalized) }) {
-    return false
+  row[pattern.length()]
+}
+
+///|
+priv struct BatchMatcher {
+  extensions : Array[String]
+  include_names : Array[SegmentGlob]
+  exclude_names : Array[SegmentGlob]
+  include_paths : Array[Array[SegmentGlob]]
+  exclude_paths : Array[Array[SegmentGlob]]
+}
+
+///|
+fn BatchFilter::compile(self : BatchFilter) -> BatchMatcher {
+  let compile_path = (pat : String) => {
+    split_path_segments(pat).map(compile_segment)
   }
-  if self.exclude_paths.any(fn(pat) { match_path_glob(pat, normalized) }) {
-    return false
+  {
+    extensions: self.extensions.map(ext => {
+      to_ascii_lowercase(
+        if ext.is_empty() || ext.has_prefix(".") {
+          ext
+        } else {
+          "." + ext
+        },
+      )
+    }),
+    include_names: self.include_names.map(compile_segment),
+    exclude_names: self.exclude_names.map(compile_segment),
+    include_paths: self.include_paths.map(compile_path),
+    exclude_paths: self.exclude_paths.map(compile_path),
   }
-  true
+}
+
+///|
+priv enum Selection {
+  ExtensionMismatch
+  FilteredOut
+  Selected
+}
+
+///|
+fn BatchMatcher::select_path(self : BatchMatcher, path : String) -> Selection {
+  let segs = split_path_segments(path)
+  guard segs.last() is Some(name) else { return ExtensionMismatch }
+  if !self.extensions.is_empty() {
+    let lower = to_ascii_lowercase(name)
+    if !self.extensions.any(ext => !ext.is_empty() && lower.has_suffix(ext)) {
+      return ExtensionMismatch
+    }
+  }
+  if (
+      !self.include_names.is_empty() &&
+      !self.include_names.any(pat => match_segment_glob(pat, name))
+    ) ||
+    self.exclude_names.any(pat => match_segment_glob(pat, name)) ||
+    (
+      !self.include_paths.is_empty() &&
+      !self.include_paths.any(pat => match_path_glob(pat, segs))
+    ) ||
+    self.exclude_paths.any(pat => match_path_glob(pat, segs)) {
+    FilteredOut
+  } else {
+    Selected
+  }
 }

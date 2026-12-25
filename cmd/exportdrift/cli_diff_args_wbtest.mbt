@@ -493,3 +493,58 @@ test "diff --both text formatting covers breaks-both, breaks-forward, column shi
   ignore(command(["check", payments, baseline, "--min-matched="], 2))
   ignore(command(["check", payments, baseline, "--min-matched"], 2))
 }
+
+///|
+test "CLI ratio rejects rounded out-of-bounds values and underflow before output" {
+  let partial = "examples/payments-renamed.csv"
+  let output = workspace + "/invalid-threshold.csv"
+  for
+    raw in [
+      "1.0000000000000001", "10000000000000001e-16", "1e-9999", "-1e-9999",
+    ] {
+    let option = "--min-match-ratio=" + raw
+    let invalid = command(
+      ["normalize", payments, baseline, "--out", output, option],
+      2,
+    )
+    assert_true(invalid.stderr.contains("--min-match-ratio"))
+    assert_true(fixture_contents(output) is None)
+  }
+  for raw in ["0", "0e999", "75e-2", "0.750"] {
+    ignore(command(["check", payments, partial, "--min-match-ratio=" + raw], 0))
+  }
+  for raw in ["0.7500000000001", "0.99999999999999999", "10e-1"] {
+    ignore(command(["check", payments, partial, "--min-match-ratio=" + raw], 1))
+  }
+}
+
+///|
+test "diff renders multiline names on one line while JSON retains original values" {
+  let raw = "multi\nline\u{1b}[31m\r\t\u{202e}尾"
+  let before = @drift.snapshot_header(["id"], Comma)
+  let after = @drift.snapshot_header(["id", raw], Comma)
+  let a = fixture("line-old.json", before.to_json().stringify())
+  let b = fixture("line-new.json", after.to_json().stringify())
+  let text = command(["diff", a, b], 1).stdout
+  assert_false(text.contains("multi\nline"))
+  assert_false(text.contains("\u{1b}"))
+  assert_true(text.contains("multi\\nline\\u001b[31m\\r\\t\\u202e尾"))
+  let report : @drift.ContractDiff = @json.from_json(
+    @json.parse(command(["diff", a, b, "--json"], 1).stdout),
+  )
+  assert_eq(report.changes[0].fields, [raw])
+  assert_eq(report.format_text() + "\n", text)
+}
+
+///|
+test "long legal report names do not overflow the staging filename" {
+  let root = workspace
+  let output = root + "/" + "a".repeat(225) + ".json"
+  let args = ["diff", payments, payments, "--json", "--out", output]
+  ignore(command(args, 0))
+  let saved = fixture_contents(output)
+  assert_true(saved is Some(_))
+  ignore(command(args, 2))
+  assert_eq(fixture_contents(output), saved)
+  assert_false(has_temp_output(root))
+}

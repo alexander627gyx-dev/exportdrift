@@ -6,6 +6,8 @@
 
 ## 1. 核心核验对照总表
 
+下表保留 `0.8.0` 的验收基线。`0.8.1` 的本地回归结果见 [README](../README.md)，实测覆盖率为 96.56%。下方命令已更新到 `0.8.1`。
+
 | 核验维度 | 仓库与公开证据位置 | 本地复现命令 | 实测基线（`v0.8.0`） |
 | --- | --- | --- | --- |
 | **MoonBit 实现与编译器版本** | 40 个 `.mbt` 模块化源文件（纯 MoonBit 核心库 + 最小化 JS 宿主 I/O）、[scripts/check-version.mjs](../scripts/check-version.mjs) | `moon version --all`、`node scripts/check-version.mjs` | `moonc >= 1.0.0-rc1`；按 LF 字节统计 MoonBit 占比 **91.52%**（417,735 / 456,441 字节，含独立 Python Oracle 与 SQLite 集成脚本，未修改统计规则） |
@@ -59,7 +61,7 @@ node scripts/benchmark.mjs --cli _build/js/release/build/cmd/exportdrift/exportd
 # 5. Mooncakes 发布包打包、逐字节清单核对与解包重建验证
 moon info --target js
 moon package
-node scripts/check-package.mjs _build/publish/alexander627gyx-dev-exportdrift-0.8.0.zip
+node scripts/check-package.mjs _build/publish/alexander627gyx-dev-exportdrift-0.8.1.zip
 ```
 
 ---

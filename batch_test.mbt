@@ -478,3 +478,376 @@ test "parse_retry_report rejects changed fail_on_empty setting" {
     _ => fail("expected InvalidRetryReport for fail_on_empty mismatch")
   }
 }
+
+///|
+test "file retries cannot turn cancelled or empty failed batches into passes" {
+  let prepared = batch_test_contract()
+  let token = @exportdrift.CancellationToken::new()
+  let partial = prepared.check_batch(
+    ["bad.csv", "unseen.csv"],
+    _ => Csv("id"),
+    on_progress=_ => token.cancel(),
+    cancel=token,
+  )
+  let empty = prepared.check_batch_with_options([], _ => Csv("id"), options={
+    mode: "full",
+    fail_on_empty: true,
+  })
+  let loaded = []
+  for previous in [partial, empty] {
+    let retry = prepared.recheck_failed(previous, p => {
+      loaded.push(p)
+      Csv("id,amount")
+    })
+    assert_false(retry.all_compatible())
+    assert_eq(retry.summary.cancelled, previous.summary.cancelled)
+    assert_eq(retry.summary.empty_failed, previous.summary.empty_failed)
+    let explicit = prepared.recheck_failed_with_policy(
+      previous,
+      _ => Csv("id,amount"),
+      @exportdrift.CheckPolicy::default(),
+    )
+    assert_false(explicit.all_compatible())
+  }
+  assert_true(loaded.is_empty())
+}
+
+///|
+test "file retries retain filters for later directory recovery" {
+  let prepared = batch_test_contract()
+  let filter = {
+    ..@exportdrift.BatchFilter::default(),
+    include_names: ["pay*.csv"],
+  }
+  let original = prepared.check_batch_with_options(
+    ["pay.csv", "other.csv"],
+    _ => Csv("id"),
+    filter~,
+    scan_errors=[
+      { path: "restricted", kind: "directory_read_error", error: "EACCES", },
+    ],
+    options={ mode: "full", fail_on_empty: true, },
+  )
+  let retry = prepared.recheck_failed(original, _ => Csv("id"))
+  let again = prepared.recheck_failed_with_policy(
+    retry,
+    _ => Csv("id,amount"),
+    @exportdrift.CheckPolicy::default(),
+  )
+  for report in [retry, again] {
+    let plan = @exportdrift.parse_retry_report(
+      report.to_json().stringify(),
+      prepared,
+    )
+    assert_eq(plan.filter, Some(filter))
+    assert_eq(plan.failed_dirs, ["restricted"])
+    assert_true(report.metadata.fail_on_empty)
+    assert_eq(report.summary.processed, 1)
+    assert_false(report.all_compatible())
+  }
+}
+
+///|
+test "file retry keeps the original strict policy unless explicitly overridden" {
+  let prepared = batch_test_contract()
+  let original = prepared.check_batch_with_policy(
+    ["dirty.csv"],
+    _ => Csv("id,amount, extra"),
+    @exportdrift.CheckPolicy::strict(),
+  )
+  assert_false(original.all_compatible())
+  let retried = prepared.recheck_failed(original, _ => Csv("id,amount, extra"))
+  assert_false(retried.all_compatible())
+  assert_eq(retried.metadata.policy, original.metadata.policy)
+  let relaxed = prepared.recheck_failed_with_policy(
+    original,
+    _ => Csv("id,amount, extra"),
+    @exportdrift.CheckPolicy::default(),
+  )
+  assert_true(relaxed.all_compatible())
+}
+
+///|
+test "retry rejects contradictory completion flags and v2 binding downgrade" {
+  let prepared = batch_test_contract()
+  let incomplete = prepared
+    .check_batch_with_options(["bad.csv"], _ => Csv("id"), scan_errors=[
+      { path: "missing", kind: "directory_missing", error: "ENOENT", },
+    ])
+    .to_json()
+    .stringify()
+  let full = prepared
+    .check_batch(["bad.csv"], _ => Csv("id"))
+    .to_json()
+    .stringify()
+  for
+    invalid in [
+      incomplete.replace(old="\"complete\":false", new="\"complete\":true"),
+      full.replace(old="\"report_version\":2", new="\"report_version\":1"),
+      full.replace(old="\"report_version\":2,", new=""),
+      full.replace(old="\"empty_failed\":false", new="\"empty_failed\":true"),
+    ] {
+    let outcome = Ok(@exportdrift.parse_retry_report(invalid, prepared)) catch {
+      e => Err(e)
+    }
+    assert_true(outcome is Err(@exportdrift.InvalidRetryReport(_)))
+  }
+}
+
+///|
+test "batch filter metadata preserves selection across callbacks and retries" {
+  let prepared = batch_test_contract()
+  let filter = {
+    ..@exportdrift.BatchFilter::default(),
+    include_names: ["pay*.csv"],
+  }
+  let report = prepared.check_batch(
+    ["pay.csv", "other.csv"],
+    _ => Csv("id"),
+    filter~,
+    on_progress=_ => filter.include_names.clear(),
+  )
+  assert_eq(report.metadata.filter.include_names, ["pay*.csv"])
+  let retry = prepared.recheck_failed(report, _ => Csv("id"))
+  report.metadata.filter.include_names.push("other.csv")
+  assert_eq(retry.metadata.filter.include_names, ["pay*.csv"])
+  let plan = @exportdrift.parse_retry_report(
+    retry.to_json().stringify(),
+    prepared,
+  )
+  assert_false(plan.filter.unwrap().matches_path("other.csv"))
+}
+
+///|
+test "extract_failed_paths validates summary counts while supporting results-only input" {
+  let prepared = batch_test_contract()
+  let json = prepared
+    .check_batch(["bad.csv"], _ => Csv("id"))
+    .to_json()
+    .stringify()
+  for
+    invalid in [
+      json.replace(old="\"processed\":1", new="\"processed\":2"),
+      json.replace(old="\"incompatible\":1", new="\"incompatible\":0"),
+      json.replace(old="\"total_selected\":1", new="\"total_selected\":0"),
+      json.replace(old="\"scan_complete\":true", new="\"scan_complete\":false"),
+      "{\"summary\":\"wrong\",\"results\":[]}",
+    ] {
+    let result = Ok(@exportdrift.extract_failed_paths(invalid)) catch {
+      e => Err(e)
+    }
+    assert_true(result is Err(_))
+  }
+  assert_eq(
+    @exportdrift.extract_failed_paths(
+      "{\"results\":[{\"path\":\"x.csv\",\"status\":\"parse_error\"}]}",
+    ),
+    ["x.csv"],
+  )
+  let good = prepared.check_batch(["ok.csv"], _ => Csv("id,amount"))
+  assert_true(
+    @exportdrift.extract_failed_paths(good.to_json().stringify()).is_empty(),
+  )
+}
+
+///|
+test "relative report paths cannot turn drive-qualified after dot prefix normalization" {
+  for raw in ["./C:/bad.csv", ".\\d:\\bad.csv", "././z:bad.csv"] {
+    let result = Ok(@exportdrift.validate_report_relative_path(raw)) catch {
+      e => Err(e)
+    }
+    assert_true(result is Err(@exportdrift.InvalidRetryReport(_)))
+  }
+  let valid = "./".repeat(10000) + "data//2026\\ok.csv"
+  assert_eq(
+    @exportdrift.validate_report_relative_path(valid),
+    "data/2026/ok.csv",
+  )
+  assert_eq(@exportdrift.normalize_batch_path("/./data"), "./data")
+}
+
+///|
+test "retry and failed path extraction require exact report versions and counts" {
+  let prepared = batch_test_contract()
+  let report = prepared
+    .check_batch(["bad.csv"], _ => Csv("id"))
+    .to_json()
+    .stringify()
+  for
+    invalid in [
+      report.replace(
+        old="\"report_version\":2",
+        new="\"report_version\":2.0000000000000001",
+      ),
+      report.replace(
+        old="\"processed\":1",
+        new="\"processed\":0.99999999999999999",
+      ),
+      report.replace(old="\"read_errors\":0", new="\"read_errors\":1e-999"),
+    ] {
+    let retry = Ok(@exportdrift.parse_retry_report(invalid, prepared)) catch {
+      e => Err(e)
+    }
+    assert_true(retry is Err(@exportdrift.InvalidRetryReport(_)))
+    let files = Ok(@exportdrift.extract_failed_paths(invalid)) catch {
+      e => Err(e)
+    }
+    assert_true(files is Err(_))
+  }
+  let exact = report
+    .replace(old="\"processed\":1", new="\"processed\":100e-2")
+    .replace(old="\"report_version\":2", new="\"report_version\":0.020e2")
+  assert_eq(@exportdrift.parse_retry_report(exact, prepared).failed_files, [
+    "bad.csv",
+  ])
+}
+
+///|
+test "glob filters agree on Unicode names, nested wildcards and empty selection reasons" {
+  let prepared = batch_test_contract()
+  let filter : @exportdrift.BatchFilter = {
+    extensions: ["CsV", "tsv"],
+    include_names: ["p**?.*", "exact.csv"],
+    include_paths: ["./data/**/**/p*", "data/exact.csv"],
+    exclude_paths: ["**/skip/**"],
+    exclude_names: ["p_tmp.*"],
+  }
+  let paths = [
+    "data/p🧾.CSV", "data/p.CSV", "data/2026/12/p中.tsv", "data/exact.csv", "data/skip/p2.csv",
+    "data\\p_tmp.csv", "data/p.txt", "other/p3.csv",
+  ]
+  let selected = ["data/p🧾.CSV", "data/2026/12/p中.tsv", "data/exact.csv"]
+  assert_eq(paths.filter(p => filter.matches_path(p)), selected)
+  let report = prepared.check_batch(paths, _ => Csv("id,amount"), filter~)
+  assert_eq(report.results.map(r => r.path), selected)
+  let none = prepared.check_batch(
+    ["data/p.txt"],
+    _ => Csv("id,amount"),
+    filter~,
+  )
+  assert_eq(none.summary.empty_reason, Some("no_matching_files"))
+  let excluded = prepared.check_batch(
+    ["data/skip/p2.csv"],
+    _ => Csv("id,amount"),
+    filter~,
+  )
+  assert_eq(excluded.summary.empty_reason, Some("all_filtered_out"))
+}
+
+///|
+test "batch text escapes controls in file paths, directory issues and loader messages" {
+  let path = "part\nname.csv"
+  let report = batch_test_contract().check_batch_with_options(
+    [path],
+    _ => ReadFailure("failed\r\nnext\u{1b}[32m"),
+    scan_errors=[
+      {
+        path: "folder\u{2028}two",
+        kind: "read_error",
+        error: "unexpected\u{85}break",
+      },
+    ],
+  )
+  let text = report.format_text()
+  assert_true(text.contains("part\\nname.csv"))
+  assert_true(text.contains("failed\\r\\nnext\\u001b[32m"))
+  assert_true(text.contains("folder\\u2028two"))
+  assert_true(text.contains("unexpected\\u0085break"))
+  assert_eq(report.failed_paths(), [path])
+  assert_eq(@exportdrift.extract_failed_paths(report.to_json().stringify()), [
+    path,
+  ])
+}
+
+///|
+test "v2 retries reject failed files outside the stored selection" {
+  let prepared = batch_test_contract()
+  let report = prepared
+    .check_batch(["in/pay.csv"], _ => Csv("id"), filter={
+      ..@exportdrift.BatchFilter::default(),
+      include_paths: ["in/**"],
+      exclude_names: ["skip*"],
+    })
+    .to_json()
+    .stringify()
+  assert_eq(@exportdrift.parse_retry_report(report, prepared).failed_files, [
+    "in/pay.csv",
+  ])
+  for other in ["in/pay.txt", "in/skip.csv", "out/pay.csv"] {
+    let changed = report.replace(old="in/pay.csv", new=other)
+    let result = Ok(@exportdrift.parse_retry_report(changed, prepared)) catch {
+      err => Err(err)
+    }
+    assert_true(result is Err(@exportdrift.InvalidRetryReport(_)), msg=other)
+  }
+}
+
+///|
+test "v2 retries reject invalid stored policy even without a current policy" {
+  let prepared = batch_test_contract()
+  let report = prepared.check_batch_with_policy(["x.csv"], _ => Csv("id"), {
+    ..@exportdrift.CheckPolicy::default(),
+    min_matched_columns: Some(1),
+  })
+  let bad = report
+    .to_json()
+    .stringify()
+    .replace(old="\"min_matched_columns\":1", new="\"min_matched_columns\":-1")
+  let result = Ok(@exportdrift.parse_retry_report(bad, prepared)) catch {
+    err => Err(err)
+  }
+  assert_true(result is Err(@exportdrift.InvalidRetryReport(_)))
+}
+
+///|
+test "saved retry policy rejects rounded thresholds before numeric conversion" {
+  let prepared = batch_test_contract()
+  let original = prepared
+    .check_batch_with_policy(["x.csv"], _ => Csv("id"), {
+      ..@exportdrift.CheckPolicy::default(),
+      min_matched_columns: Some(1),
+      min_match_ratio: Some(0.5),
+    })
+    .to_json()
+    .stringify()
+  assert_eq(@exportdrift.parse_retry_report(original, prepared).failed_files, [
+    "x.csv",
+  ])
+  for
+    (key, old_value, bad) in [
+      ("min_match_ratio", "0.5", "1.00000000000000001"),
+      ("min_match_ratio", "0.5", "1e-999"),
+      ("min_matched_columns", "1", "1.00000000000000001"),
+    ] {
+    let changed = original.replace(
+      old="\"\{key}\":\{old_value}",
+      new="\"\{key}\":\{bad}",
+    )
+    assert_true(changed != original)
+    let result = Ok(@exportdrift.parse_retry_report(changed, prepared)) catch {
+      e => Err(e)
+    }
+    assert_true(result is Err(@exportdrift.InvalidRetryReport(_)), msg=bad)
+  }
+}
+
+///|
+test "retry thresholds accept exact integers with trailing zeros supplied by the exponent" {
+  let prepared = batch_test_contract()
+  let report = prepared.check_batch_with_policy(["x.csv"], _ => Csv("id"), {
+    ..@exportdrift.CheckPolicy::default(),
+    min_matched_columns: Some(10),
+  })
+  let raw = report.to_json().stringify()
+  let compact = raw.replace(
+    old="\"min_matched_columns\":10",
+    new="\"min_matched_columns\":1e1",
+  )
+  assert_true(compact != raw)
+  let plan = @exportdrift.parse_retry_report(
+    compact,
+    prepared,
+    current_policy=Some(report.metadata.policy),
+  )
+  assert_eq(plan.failed_files, ["x.csv"])
+}

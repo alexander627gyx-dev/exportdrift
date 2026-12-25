@@ -128,7 +128,7 @@ pub fn NormalizeError::description(self : NormalizeError) -> String {
       let codes = report.issues
         .filter(fn(i) { i.blocking })
         .map(fn(i) { i.code })
-      if codes.contains("zero_matched_columns") {
+      if codes[:] is ["zero_matched_columns"] {
         "incompatible CSV header: " +
         codes.join(", ") +
         " (no input columns matched declared contract fields; refusing to drop input data — pass --allow-zero-matches to override)"
@@ -196,7 +196,7 @@ pub fn format_csv_record(
       buf.write_char(sep)
     }
     let value = fields[i]
-    let encoded = format_csv_field(value, delimiter)
+    let encoded = encode_record_field(value, delimiter, fields.length())
     // A leading FEFF in the first name must survive a subsequent BOM-aware read.
     if i == 0 && value.has_prefix("\u{feff}") && encoded == value {
       buf.write_char('"')
@@ -229,6 +229,7 @@ fn utf8_char_bytes(ch : Char) -> Int32 {
 /// across arbitrary text chunks (handling BOM, CRLF split across chunks, multiline
 /// quoted fields, escaped quotes, empty fields, and exact line/column locations).
 struct CsvStreamParser {
+  mut closed : Bool
   separator : Char
   header_limit : Int32?
   record_limit : Int32?
@@ -253,6 +254,7 @@ pub fn CsvStreamParser::new(
   record_limit~ : Int32? = None,
 ) -> CsvStreamParser {
   {
+    closed: false,
     separator: delimiter.character(),
     header_limit,
     record_limit,
@@ -285,7 +287,7 @@ fn CsvStreamParser::charge_bytes(
     self.current_record_bytes > limit {
     raise SyntaxError(
       1,
-      self.record_start_line,
+      self.line,
       self.col + 1,
       "CSV header exceeds \{limit} bytes",
     )
@@ -293,7 +295,7 @@ fn CsvStreamParser::charge_bytes(
   if self.record_limit is Some(limit) && self.current_record_bytes > limit {
     raise SyntaxError(
       self.record_number,
-      self.record_start_line,
+      self.line,
       self.col + 1,
       "CSV record exceeds \{limit} bytes",
     )
@@ -303,11 +305,24 @@ fn CsvStreamParser::charge_bytes(
 ///|
 /// Feed a decoded text chunk into the incremental CSV parser.
 /// Invokes `on_record(record_number, start_line, fields)` immediately as each
-/// complete logical record ends. Set `eof=true` on the final chunk.
+/// complete logical record ends. Set `eof=true` on the final chunk. EOF or
+/// an error closes the parser. Do not call feed from inside the callback.
 pub fn CsvStreamParser::feed(
   self : CsvStreamParser,
   chunk : String,
   eof~ : Bool = false,
+  on_record : (Int32, Int32, Array[String]) -> Unit raise NormalizeError,
+) -> Unit raise NormalizeError {
+  self.begin_chunk()
+  self.consume(chunk, eof, on_record)
+  self.closed = eof
+}
+
+///|
+fn CsvStreamParser::consume(
+  self : CsvStreamParser,
+  chunk : String,
+  eof : Bool,
   on_record : (Int32, Int32, Array[String]) -> Unit raise NormalizeError,
 ) -> Unit raise NormalizeError {
   for ch in chunk {
@@ -522,13 +537,14 @@ pub fn CsvNormalizer::new(
     raise InvalidPolicyOption("record_limit must be positive")
   }
   // Validate that every configured default refers to a declared contract column.
-  let declared : Map[String, Bool] = Map([])
-  for col in prepared.contract.columns {
-    declared[col.name] = true
-  }
-  for key, _ in options.defaults {
-    if !declared.contains(key) {
+  for key, value in options.defaults {
+    if prepared.canonical_index(key) is None {
       raise UnknownDefaultColumn(key)
+    }
+    if value.contains("\u{0000}") {
+      raise InvalidPolicyOption(
+        "default for column \{Json(key).stringify()} contains NUL",
+      )
     }
   }
   let out_delimiter = match options.output_delimiter {
@@ -537,7 +553,7 @@ pub fn CsvNormalizer::new(
   }
   {
     prepared,
-    options,
+    options: { ..options, defaults: options.defaults.copy(), },
     policy,
     out_delimiter,
     parser: CsvStreamParser::new(
@@ -566,7 +582,8 @@ fn CsvNormalizer::flush_if_needed(
   self : CsvNormalizer,
   force : Bool,
   on_output : (String) -> Unit,
-) -> Unit {
+  cancel : CancellationToken,
+) -> Unit raise NormalizeError {
   if self.buffered_chars == 0 {
     return
   }
@@ -575,12 +592,16 @@ fn CsvNormalizer::flush_if_needed(
     self.out_buf = StringBuilder()
     self.buffered_chars = 0
     on_output(chunk)
+    if cancel.is_cancelled() {
+      raise Cancelled(self.data_rows)
+    }
   }
 }
 
 ///|
 /// Feed an input text chunk and emit normalized CSV output chunks via `on_output`.
-/// Cooperative cancellation stops cleanly without completing output.
+/// EOF, cancellation or failure closes the normalizer. On failure, discard
+/// all previously emitted output and use a fresh instance to retry.
 pub fn CsvNormalizer::feed(
   self : CsvNormalizer,
   chunk : String,
@@ -591,15 +612,12 @@ pub fn CsvNormalizer::feed(
   if self.closed {
     raise InvalidPolicyOption("normalizer is closed")
   }
+  self.closed = true
   if cancel.is_cancelled() {
-    self.closed = true
     raise Cancelled(self.data_rows)
   }
   let eol = self.options.line_ending.as_str()
   let out_delim = self.out_delimiter
-  errdefer {
-    self.closed = true
-  }
   self.parser.feed(chunk, eof~, (record_no, start_line, fields) => {
     if cancel.is_cancelled() {
       raise Cancelled(self.data_rows)
@@ -718,7 +736,7 @@ pub fn CsvNormalizer::feed(
         FromInput(idx) => fields[idx]
         DefaultValue(v) => v
       }
-      let formatted = format_csv_field(value, out_delim)
+      let formatted = encode_record_field(value, out_delim, self.plan.length())
       self.out_buf.write_string(formatted)
       self.buffered_chars += formatted.length()
     }
@@ -726,15 +744,11 @@ pub fn CsvNormalizer::feed(
     self.buffered_chars += eol.length()
     self.data_rows += 1
     if self.buffered_chars >= 65536 {
-      self.flush_if_needed(false, on_output)
+      self.flush_if_needed(false, on_output, cancel)
     }
   })
-  if eof {
-    self.closed = true
-    self.flush_if_needed(true, on_output)
-  } else {
-    self.flush_if_needed(false, on_output)
-  }
+  self.flush_if_needed(eof, on_output, cancel)
+  self.closed = eof
 }
 
 ///|
@@ -749,8 +763,8 @@ pub fn CsvNormalizer::stats(self : CsvNormalizer) -> NormalizeStats {
     kept_extra_columns: self.kept_extra_columns,
     dropped_extra_columns: self.dropped_extra_columns,
     output_delimiter: delimiter_name(self.out_delimiter),
-    output_headers: self.output_headers,
-    warnings: self.warnings,
+    output_headers: self.output_headers.copy(),
+    warnings: self.warnings.copy(),
   }
 }
 
@@ -768,4 +782,35 @@ pub fn PreparedContract::normalize_csv(
   let out = StringBuilder()
   normalizer.feed(csv, eof=true, fn(part) { out.write_string(part) })
   (out.to_string(), normalizer.stats())
+}
+
+///|
+// Readers that skip blank lines must still see a single empty field.
+fn encode_record_field(
+  value : String,
+  delimiter : Delimiter,
+  width : Int32,
+) -> String {
+  if width == 1 && value.is_empty() {
+    "\"\""
+  } else {
+    format_csv_field(value, delimiter)
+  }
+}
+
+///|
+// Keep the parser locked while invoking record callbacks.
+// Reopen only after a successful non-final chunk.
+fn CsvStreamParser::begin_chunk(
+  self : CsvStreamParser,
+) -> Unit raise NormalizeError {
+  if self.closed {
+    raise SyntaxError(
+      self.record_number,
+      self.line,
+      self.col + 1,
+      "CSV stream is closed or already processing a chunk",
+    )
+  }
+  self.closed = true
 }

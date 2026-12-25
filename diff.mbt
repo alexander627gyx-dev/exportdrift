@@ -11,41 +11,6 @@ fn normalize_identifier(name : String) -> String {
 }
 
 ///|
-fn levenshtein_distance(a : String, b : String) -> Int32 {
-  let sa = a.to_array()
-  let sb = b.to_array()
-  let m = sa.length()
-  let n = sb.length()
-  if m == 0 {
-    return n
-  }
-  if n == 0 {
-    return m
-  }
-  let mut prev = FixedArray::makei(n + 1, j => j)
-  for i = 1; i <= m; i = i + 1 {
-    let curr = FixedArray::make(n + 1, 0)
-    curr[0] = i
-    for j = 1; j <= n; j = j + 1 {
-      let cost = if sa[i - 1] == sb[j - 1] { 0 } else { 1 }
-      let del = prev[j] + 1
-      let ins = curr[j - 1] + 1
-      let sub = prev[j - 1] + cost
-      let mut best = del
-      if ins < best {
-        best = ins
-      }
-      if sub < best {
-        best = sub
-      }
-      curr[j] = best
-    }
-    prev = curr
-  }
-  prev[n]
-}
-
-///|
 fn column_all_names(col : Column) -> Array[String] {
   let names : Array[String] = [col.name]
   for a in col.aliases {
@@ -55,16 +20,12 @@ fn column_all_names(col : Column) -> Array[String] {
 }
 
 ///|
-fn shared_names(a : Column, b : Column) -> Array[String] {
-  let a_names = column_all_names(a)
-  let b_names = column_all_names(b)
-  let common : Array[String] = []
-  for name in a_names {
-    if b_names.contains(name) {
-      common.push(name)
-    }
-  }
-  common
+fn shared_names(
+  col : Column,
+  other : PreparedContract,
+  index : Int32,
+) -> Array[String] {
+  column_all_names(col).filter(name => other.owners.get(name) == Some(index))
 }
 
 ///|
@@ -74,20 +35,17 @@ fn rename_candidate_reason(
   new_idx : Int32,
   new_col : Column,
   single_swap : Bool,
+  na : Array[Char],
+  nb : Array[Char],
 ) -> String? {
-  let na = normalize_identifier(old_col.name)
-  let nb = normalize_identifier(new_col.name)
   if !na.is_empty() && na == nb {
-    return Some("normalized column names match (\{na})")
+    return Some("normalized column names match (\{String::from_array(na)})")
   }
-  let max_len = if na.length() > nb.length() {
-    na.length()
-  } else {
-    nb.length()
-  }
+  let max_len = na.length().max(nb.length())
   if max_len >= 4 {
-    let dist = levenshtein_distance(na, nb)
-    if dist <= 2 || dist * 3 <= max_len {
+    let limit = (max_len / 3).max(2)
+    let dist = bounded_distance(na, nb, limit)
+    if dist <= limit {
       return Some(
         "column names are lexically close (edit distance \{dist} between normalized names)",
       )
@@ -117,6 +75,10 @@ pub fn diff_contracts(
   let old_prep = old_contract.prepare()
   let new_prep = new_contract.prepare()
   let changes : Array[ContractChange] = []
+  let (source, target) = match direction {
+    ExistingExports => (old_contract, new_contract)
+    DownstreamConsumer => (new_contract, old_contract)
+  }
 
   // 1. Contract-level configuration changes (delimiter, allow_extra, enforce_order).
   if old_contract.delimiter != new_contract.delimiter {
@@ -167,6 +129,18 @@ pub fn diff_contracts(
 
   if old_contract.enforce_order != new_contract.enforce_order {
     let (impact, migration) = match (direction, new_contract.enforce_order) {
+      _ if target.columns.length() == 1 =>
+        (
+          ChangeImpact::Compatible,
+          "a single declared column has no relative ordering constraint",
+        )
+      _ if target.enforce_order &&
+        !source.allow_extra &&
+        !has_order_pair(old_prep, new_prep) =>
+        (
+          Compatible,
+          "fewer than two fields can participate in ordering because the source forbids extra columns",
+        )
       (ExistingExports, true) =>
         (
           Breaking,
@@ -202,12 +176,8 @@ pub fn diff_contracts(
   let new_count = new_contract.columns.length()
   let old_to_new = FixedArray::make(old_count, -1)
   let new_to_old = FixedArray::make(new_count, -1)
-  let new_by_name : Map[String, Int32] = Map([])
-  for ni, col in new_contract.columns {
-    new_by_name[col.name] = ni
-  }
   for oi, col in old_contract.columns {
-    if new_by_name.get(col.name) is Some(ni) {
+    if new_prep.canonical_index(col.name) is Some(ni) {
       old_to_new[oi] = ni
       new_to_old[ni] = oi
     }
@@ -219,45 +189,33 @@ pub fn diff_contracts(
       unmatched_old.push(oi)
     }
   }
-  let unmatched_new : Array[Int32] = []
-  for ni = 0; ni < new_count; ni = ni + 1 {
-    if new_to_old[ni] < 0 {
-      unmatched_new.push(ni)
+  // Each spelling has one owner per contract. Track distinct neighbours,
+  // not spelling counts: several shared aliases may describe one rename.
+  let old_links = FixedArray::make(old_count, -1)
+  let new_links = FixedArray::make(new_count, -1)
+  fn link(links : FixedArray[Int32], index : Int32, owner : Int32) -> Unit {
+    if links[index] == -1 {
+      links[index] = owner
+    } else if links[index] != owner {
+      links[index] = -2 // multiple owners
     }
   }
-
-  // Build bipartite overlap graph between unmatched old/new columns via explicit
-  // canonical/alias overlap. Only unique 1-to-1 links qualify as confirmed renames.
-  let old_links : Map[Int32, Array[Int32]] = Map([])
-  let new_links : Map[Int32, Array[Int32]] = Map([])
   for oi in unmatched_old {
-    for ni in unmatched_new {
-      let overlap = shared_names(
-        old_contract.columns[oi],
-        new_contract.columns[ni],
-      )
-      if !overlap.is_empty() {
-        match old_links.get(oi) {
-          Some(list) => list.push(ni)
-          None => old_links[oi] = [ni]
-        }
-        match new_links.get(ni) {
-          Some(list) => list.push(oi)
-          None => new_links[ni] = [oi]
-        }
+    for name in column_all_names(old_contract.columns[oi]) {
+      if new_prep.owners.get(name) is Some(ni) && new_to_old[ni] < 0 {
+        link(old_links, oi, ni)
+        link(new_links, ni, oi)
       }
     }
   }
 
   let confirmed_renames : Array[(Int32, Int32)] = []
   for oi in unmatched_old {
-    if old_links.get(oi) is Some(targets) && targets.length() == 1 {
-      let ni = targets[0]
-      if new_links.get(ni) is Some(sources) && sources.length() == 1 {
-        old_to_new[oi] = ni
-        new_to_old[ni] = oi
-        confirmed_renames.push((oi, ni))
-      }
+    let ni = old_links[oi]
+    if ni >= 0 && new_links[ni] == oi {
+      old_to_new[oi] = ni
+      new_to_old[ni] = oi
+      confirmed_renames.push((oi, ni))
     }
   }
 
@@ -268,7 +226,7 @@ pub fn diff_contracts(
     let new_col = new_contract.columns[ni]
     let old_preserved = new_col.aliases.contains(old_col.name)
     let new_known_to_old = old_col.aliases.contains(new_col.name)
-    let overlap = shared_names(old_col, new_col)
+    let overlap = shared_names(old_col, new_prep, ni)
     let (impact, migration) = match direction {
       ExistingExports =>
         if !old_preserved {
@@ -439,12 +397,27 @@ pub fn diff_contracts(
   // 5. Emit rename candidates for uncertain pairs (never silently inferred as confirmed).
   let single_swap = remaining_removed.length() == 1 &&
     remaining_added.length() == 1
+  let added_names = if remaining_removed.is_empty() {
+    []
+  } else {
+    remaining_added.map(ni => {
+      normalize_identifier(new_contract.columns[ni].name).to_array()
+    })
+  }
   for oi in remaining_removed {
+    if remaining_added.is_empty() {
+      break
+    }
     let old_col = old_contract.columns[oi]
-    for ni in remaining_added {
+    let old_name = normalize_identifier(old_col.name).to_array()
+    for j, ni in remaining_added {
       let new_col = new_contract.columns[ni]
       // Also flag ambiguous multi-way alias overlaps as candidates needing manual review.
-      let overlap = shared_names(old_col, new_col)
+      let overlap = if old_links[oi] == -1 || new_links[ni] == -1 {
+        []
+      } else {
+        shared_names(old_col, new_prep, ni)
+      }
       let reason = if !overlap.is_empty() {
         Some(
           "ambiguous shared alias/name overlap (" +
@@ -452,7 +425,15 @@ pub fn diff_contracts(
           ") across multiple columns",
         )
       } else {
-        rename_candidate_reason(oi, old_col, ni, new_col, single_swap)
+        rename_candidate_reason(
+          oi,
+          old_col,
+          ni,
+          new_col,
+          single_swap,
+          old_name,
+          added_names[j],
+        )
       }
       if reason is Some(why) {
         changes.push({
@@ -479,6 +460,11 @@ pub fn diff_contracts(
 
     if old_col.required != new_col.required {
       let (impact, migration) = match (direction, new_col.required) {
+        _ if !source.can_omit_column() =>
+          (
+            ChangeImpact::Compatible,
+            "every accepted nonempty header already contains the sole declared column",
+          )
         (ExistingExports, true) =>
           (
             Breaking,
@@ -514,11 +500,7 @@ pub fn diff_contracts(
     // Alias additions on matched column (ignore old canonical name demoted to alias,
     // which is already represented by FieldRenamed, unless needed for clarity).
     for alias_name in new_col.aliases {
-      if !old_col.aliases.contains(alias_name) && alias_name != old_col.name {
-        // Check if this alias previously belonged to a DIFFERENT column (reassignment).
-        if old_prep.owners.get(alias_name) is Some(prev_oi) && prev_oi != oi {
-          continue
-        }
+      if !old_prep.owners.contains(alias_name) {
         let (impact, detail, migration) = match direction {
           ExistingExports =>
             if old_contract.allow_extra {
@@ -561,10 +543,7 @@ pub fn diff_contracts(
     // Alias removals on matched column (skip if promoted to the new canonical name
     // or reassigned to another column, which is reported below as AliasReassigned).
     for alias_name in old_col.aliases {
-      if !new_col.aliases.contains(alias_name) && alias_name != new_col.name {
-        if new_prep.owners.get(alias_name) is Some(next_ni) && next_ni != ni {
-          continue
-        }
+      if !new_prep.owners.contains(alias_name) {
         let (impact, detail, migration) = match direction {
           ExistingExports =>
             (
@@ -628,21 +607,25 @@ pub fn diff_contracts(
   }
 
   // 8. Detect relative column order changes among matched columns.
-  let matched_new_positions : Array[(String, Int32, Int32)] = []
-  for oi = 0; oi < old_count; oi = oi + 1 {
+  // Both endpoints of an inversion are affected. Ignore additions and
+  // removals, which can shift absolute indices without changing order.
+  let crossed = FixedArray::make(old_count, false)
+  let mut min_after = new_count
+  for oi = old_count - 1; oi >= 0; oi = oi - 1 {
     let ni = old_to_new[oi]
     if ni >= 0 {
-      matched_new_positions.push((new_contract.columns[ni].name, oi, ni))
+      crossed[oi] = ni > min_after
+      min_after = min_after.min(ni)
     }
   }
-  let mut max_new_idx = -1
+  let mut max_before = -1
   let reordered_fields : Array[String] = []
-  for item in matched_new_positions {
-    let (name, _, ni) = item
-    if ni < max_new_idx {
-      reordered_fields.push(name)
-    } else {
-      max_new_idx = ni
+  for oi, ni in old_to_new {
+    if ni >= 0 {
+      if crossed[oi] || ni < max_before {
+        reordered_fields.push(new_contract.columns[ni].name)
+      }
+      max_before = max_before.max(ni)
     }
   }
   if !reordered_fields.is_empty() {
@@ -661,7 +644,12 @@ pub fn diff_contracts(
         "relative column order changed, but enforce_order is false so matching by name remains compatible",
       )
     }
-    let old_order = matched_new_positions.map(fn(x) { x.0 }).join(", ")
+    let old_order_cols : Array[String] = []
+    for oi, ni in old_to_new {
+      if ni >= 0 {
+        old_order_cols.push(old_contract.columns[oi].name)
+      }
+    }
     let new_order_cols : Array[String] = []
     for ni = 0; ni < new_count; ni = ni + 1 {
       if new_to_old[ni] >= 0 {
@@ -675,7 +663,7 @@ pub fn diff_contracts(
       detail: "relative column order changed for: " +
       reordered_fields.join(", "),
       migration,
-      old_value: Some(old_order),
+      old_value: Some(old_order_cols.join(", ")),
       new_value: Some(new_order_cols.join(", ")),
     })
   }
@@ -720,4 +708,79 @@ pub fn diff_contract_json(
   let old_contract = parse_contract(old_json)
   let new_contract = parse_contract(new_json)
   diff_contracts(old_contract, new_contract, direction~)
+}
+
+///|
+// Return the exact edit distance up to limit, otherwise limit + 1.
+// Strip equal ends, then visit only the band a qualifying edit can reach.
+fn bounded_distance(a : Array[Char], b : Array[Char], limit : Int32) -> Int32 {
+  let (longer, shorter) = if a.length() >= b.length() { (a, b) } else { (b, a) }
+  let mut m = longer.length()
+  let mut n = shorter.length()
+  let beyond = limit + 1
+  if m - n > limit {
+    return beyond
+  }
+  let mut start = 0
+  while start < n && longer[start] == shorter[start] {
+    start += 1
+  }
+  while n > start && longer[m - 1] == shorter[n - 1] {
+    m -= 1
+    n -= 1
+  }
+  m -= start
+  n -= start
+  if n == 0 {
+    return m.min(beyond)
+  }
+  let row = FixedArray::makei(n + 1, j => j.min(beyond))
+  for i = 1; i <= m; i = i + 1 {
+    let low = (i - limit).max(1)
+    let high = n.min(i + limit)
+    let mut diagonal = row[low - 1]
+    row[low - 1] = if low == 1 { i.min(beyond) } else { beyond }
+    let mut best = beyond
+    for j = low; j <= high; j = j + 1 {
+      let above = row[j]
+      let cost = if longer[start + i - 1] == shorter[start + j - 1] {
+        0
+      } else {
+        1
+      }
+      row[j] = (diagonal + cost).min(1 + above.min(row[j - 1]))
+      best = best.min(row[j])
+      diagonal = above
+    }
+    if best > limit {
+      return beyond
+    }
+  }
+  row[n].min(beyond)
+}
+
+///|
+// A closed source can expose a relative order only through two spellings
+// with distinct owners in BOTH contracts. If different names witness the
+// two differences from the first pair, those names form the pair together.
+// Check spellings directly because alias splits need not be confirmed renames.
+fn has_order_pair(old : PreparedContract, next : PreparedContract) -> Bool {
+  let mut first_old = -1
+  let mut first_new = -1
+  let mut multiple_old = false
+  let mut multiple_new = false
+  for name, oi in old.owners {
+    guard next.owners.get(name) is Some(ni) else { continue }
+    if first_old < 0 {
+      first_old = oi
+      first_new = ni
+    } else {
+      multiple_old = multiple_old || oi != first_old
+      multiple_new = multiple_new || ni != first_new
+      if multiple_old && multiple_new {
+        return true
+      }
+    }
+  }
+  false
 }

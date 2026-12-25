@@ -536,3 +536,132 @@ test "batch CLI enforces empty-task protection and retry report integrity, bindi
   ignore(command(["batch", payments, dir, "--retry-from", legacy_v1], 1))
   remove_dir_recursive(dir)
 }
+
+///|
+test "retry of a recovered empty directory preserves the report's empty guard" {
+  let root = create_workspace()
+  ignore(write_fixture(root, "recovered/ignored.txt", b"not a CSV"))
+  let prepared = read_contract(payments)
+  for guarded in [true, false] {
+    let report = prepared.check_batch_with_options(
+      [],
+      _ => Csv("unused"),
+      scan_errors=[
+        { path: "recovered", kind: "directory_read_error", error: "EACCES", },
+      ],
+      options={ mode: "full", fail_on_empty: guarded, },
+    )
+    let path = write_fixture(
+      root,
+      "retry.json",
+      @utf8.encode(report.to_json().stringify()),
+    )
+    let args = ["batch", payments, root, "--retry-from", path, "--json"]
+    let mismatch = args.copy()
+    if guarded {
+      args.push("--fail-on-empty")
+    } else {
+      mismatch.push("--fail-on-empty")
+    }
+    assert_true(command(mismatch, 2).stderr.contains("fail_on_empty"))
+    let out = command(args, if guarded { 1 } else { 0 })
+    let json = @json.parse(out.stdout)
+    assert_true(
+      json is { "summary": { "empty_failed": value, .. }, .. } &&
+      value == Json::boolean(guarded),
+    )
+  }
+}
+
+///|
+test "directory retries count excluded files and distinguish empty reasons" {
+  let root = create_workspace()
+  let prepared = read_contract(payments)
+  let filter = {
+    ..@drift.BatchFilter::default(),
+    include_names: ["wanted*.csv"],
+  }
+  let report = prepared.check_batch_with_options(
+    [],
+    _ => Csv("unused"),
+    filter~,
+    scan_errors=[
+      { path: "restored", kind: "directory_read_error", error: "EACCES", },
+    ],
+    options={ mode: "full", fail_on_empty: true, },
+  )
+  let path = write_fixture(
+    root,
+    "report.json",
+    @utf8.encode(report.to_json().stringify()),
+  )
+  let args = [
+    "batch", payments, root, "--retry-from", path, "--json", "--fail-on-empty",
+  ]
+  for
+    (file, count, reason) in [
+      ("a.txt", 1, "no_matching_files"),
+      ("b.csv", 2, "all_filtered_out"),
+    ] {
+    ignore(write_fixture(root, "restored/" + file, b"wrong"))
+    let json = @json.parse(command(args, 1).stdout)
+    guard json is { "summary": summary, .. } else { fail("missing summary") }
+    let stats : @drift.BatchSummary = @json.from_json(summary)
+    assert_eq(stats.total_discovered, count)
+    assert_eq(stats.total_selected, 0)
+    assert_eq(stats.empty_reason, Some(reason))
+    assert_true(stats.empty_failed)
+  }
+  ignore(
+    write_fixture(
+      root, "restored/wanted.csv", b"transaction_id,amount,settled_at",
+    ),
+  )
+  let result = @json.parse(command(args, 0).stdout)
+  guard result is { "summary": summary, .. } else { fail("missing summary") }
+  let stats : @drift.BatchSummary = @json.from_json(summary)
+  assert_eq(stats.total_discovered, 3)
+  assert_eq(stats.total_selected, 1)
+  assert_eq(stats.compatible, 1)
+}
+
+///|
+test "batch and retry reports omit the resolved scan root on access errors" {
+  let root = create_workspace()
+  let prepared = read_contract(payments)
+  let report = prepared.check_batch_with_options(["bad.csv"], _ => Csv("wrong"))
+  let path = write_fixture(
+    root,
+    "retry.json",
+    @utf8.encode(report.to_json().stringify()),
+  )
+  ignore(write_fixture(root, "bad.csv", b"wrong"))
+  for op in ["stat_denied", "eacces"] {
+    let target = if op == "stat_denied" {
+      root
+    } else {
+      node_join_path(root, "private-folder")
+    }
+    ignore(write_fixture(root, "private-folder/file.csv", b"wrong"))
+    let rules = ToJson::to_json([
+      { "target": Json::string(target), "op": Json::string(op) },
+    ]).stringify()
+    let mut out = ""
+    with_dir_faults(rules, () => {
+      let args = if op == "stat_denied" {
+        ["batch", payments, root, "--retry-from", path, "--json"]
+      } else {
+        ["batch", payments, root + "/.", "--json"]
+      }
+      out = try! command_in_process(args, 1).stdout
+    })
+    guard @json.parse(out)
+      is { "scan_errors": [{ "error": String(msg), .. }], .. } else {
+      fail("missing scan error")
+    }
+    assert_false(msg.contains(root))
+    assert_true(
+      msg.contains(if op == "stat_denied" { "EPERM" } else { "EACCES" }),
+    )
+  }
+}

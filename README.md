@@ -111,7 +111,7 @@ transaction_id,amount,settled_at,Currency
 pay-001,42.50,2026-12-01,CNY
 ```
 
-对于 `scan` 和位置参数重排，以连字符开头的路径请加 `./` 前缀。报告和 CSV 输出均须使用新路径，输出目录所在文件系统须支持硬链接。若校验或写入失败，程序会清理暂存文件。
+对于 `scan` 和位置参数重排，以连字符开头的路径请加 `./` 前缀。报告和 CSV 输出均须使用新路径，输出目录所在文件系统须支持硬链接。暂存文件名长度固定，目标文件名可用到文件系统允许的长度。若校验或写入失败，程序会清理暂存文件。
 
 #### 推荐主入口 vs 轻量/兼容入口速查（详见 [docs/stability.md](docs/stability.md)）
 
@@ -144,6 +144,14 @@ exportdrift batch <contract.json> <dir> \
 - `--out <file>`：任务未被取消时，经同目录临时文件暂存并硬链接原子发布到目标路径（输出目录所在文件系统须支持硬链接）；默认禁止覆盖已有文件。被取消（退出码 `2`）时绝不发布部分报告。
 - `--progress`：将逐文件巡检进度写入标准错误流，不影响标准输出 JSON。
 
+重试 v2 报告时，CLI 要求 `--fail-on-empty` 的生效状态与原任务一致。原任务显式开启时，重试也要传入该选项。若设置不一致，CLI 返回 `2`。库函数 `parse_retry_report` 会检查保存的策略是否合法，并逐个核对失败文件是否符合原筛选条件。例如，原任务只选择 `*.csv` 时，报告中出现失败文件 `other.txt` 会使 CLI 返回 `2`。失败目录本身不受文件筛选规则限制。重试时，`total_discovered` 统计直接重试的失败文件和重扫发现的文件，按路径去重。应用原筛选条件后得到 `total_selected`。例如目录恢复后只有 TXT 文件，默认 CSV 筛选会报告 `no_matching_files`，而非 `empty_directory`。
+
+`batch` 和 `diff` 的文本报告会转义字段中的换行、终端控制符和双向文本控制符，避免一个列名或文件名占用多行。解析 `--json` 输出后仍可取得原始值。
+
+`extract_failed_paths` 仍接受仅包含 `results` 的旧格式。对于完整报告，它会核对处理数量、各状态计数和目录扫描结果。报告版本和计数必须精确等于整数，不能依靠浮点舍入通过校验。需要验证契约指纹和检查策略时，请使用 `parse_retry_report` 并传入 `current_policy`。
+
+MoonBit 库的 `recheck_failed` 沿用上次的检查策略，调用 `recheck_failed_with_policy` 可显式切换。两者都保留原筛选条件和空任务保护，方便后续重扫失败目录。如果上次已取消、未执行完或因空任务失败，文件重试会原样返回该报告，请重新执行全量巡检。
+
 ### 契约差异与兼容性分析（`diff`，0.3.0 新增，0.6.0 健全性加固）
 
 ```sh
@@ -154,6 +162,10 @@ exportdrift diff <old-contract.json> <new-contract.json> \
 - `--direction existing`（默认）：校验**已有上游导出文件**在升级到新契约后是否继续兼容。
 - `--direction downstream`：校验**按新契约生成的新导出文件**是否兼容仍使用旧契约的下游消费者。
 - **兼容性健全性保障（0.6.0 加固）**：当旧契约允许额外列（`allow_extra: true`）时，新增别名、引入全新规范名重命名或新增含别名/受顺序约束的可选列均可能与历史额外列产生 `ambiguous_column` 或 `order_changed` 冲突，因此判定为 `ManualReview`（不再误判 `Compatible`）；当 `allow_extra: false` 且数学上可证明不破坏已有输入时继续保持 `Compatible`。
+- 单向 `diff` 的 `FieldOrderChanged` 只比较两版均能对应的列。`old_value` 与 `new_value` 分别使用各自版本的名称，`fields` 按旧契约顺序列出所有相对位置发生变化的列，使用新规范名。仅插入或删除其他列不会触发调序报告。
+- 来源契约禁止额外列时，单向 `diff` 会检查是否有两个名称（含别名）在两版中都分别指向不同列。若没有这样的组合，开启顺序检查本身不会破坏兼容性。例如，原契约只允许 `id`，新契约增加可选列 `memo` 并要求 `memo,id` 的顺序，原来的 `id` 仍可通过。
+- 仅声明一列时，开启顺序检查不会改变合法表头。若来源契约还禁止额外列，合法的非空表头必然包含该列，因此仅将它从可选改为必填也保持兼容。
+- 单向 `diff` 按 Unicode 码点计算规范化列名的长度和编辑距离。较长名称的长度 `n ≥ 4` 且编辑距离不超过 `max(2, floor(n / 3))` 时，会提示名称相近。名称相近仅提示人工复核，不会自动绑定字段。
 - `--fail-on-review`：当存在需要人工确认的变更（如 `allow_extra=true` 下新增别名、不确定重命名候选 `rename_candidate` 或允许额外列时的字段删除）时返回退出码 `1`，用于更严格的 CI 门禁。
 - `--out <file>`：以安全暂存方式（硬链接原子发布）将完整差异报告写出到新文件（拒绝覆盖已有文件，输出目录须支持硬链接）。
 
@@ -169,6 +181,8 @@ exportdrift normalize <contract.json> <input.csv> --out <output.csv> \
 
 - **默认零匹配数据保护（0.6.0 加固）**：`normalize` 默认启用 `CheckPolicy::normalize_default()`（`allow_zero_matches: false`）。即使契约所有字段均为可选且 `allow_extra: true`，当输入 CSV 零规范列匹配时也会默认拒绝发布（退出码 `1`，不创建输出文件，不触碰源文件与已有目标文件），防止所有原始数据列被静默丢弃。`--default` 填充列不会掩盖零匹配，也不计入 `--min-matched` / `--min-match-ratio`。如确需零匹配转换，可显式传入 `--allow-zero-matches`，输出结果中会附带明确的数据丢失风险告警（JSON `warnings` 数组与文本 `WARNING:` 行）。
 - `--out <output.csv>`：使用填充或转换选项时必填的目标文件。默认**禁止覆盖已有文件**，先流式写入同目录独占暂存文件并 `fsync`，全部校验无误后再经硬链接原子发布（输出目录须支持硬链接）。任何读取错误、行宽不匹配、契约不兼容或取消都会自动删除暂存文件且不损坏源文件。
+- 两种标准化模式的输出表头上限均为 65,536 个 UTF-8 字节。计入 BOM、引号与字段内换行，不计记录终止符。超限时返回退出码 `2`，不生成目标文件。
+- 如果输出只有一列，空字段会写成 `""`，避免跳过空行的读取器丢失整条记录。
 - `--extra keep|drop|reject`：额外列处理策略（默认 `drop` 丢弃额外列；`keep` 追加在规范列之后；`reject` 拒绝任何额外列并返回退出码 `1`）。
 - `--delimiter comma|semicolon|tab`：转换输出分隔符（默认沿用契约分隔符）。
 - `--default <column=value>`：为缺失可选字段指定填充值（不同列名可重复；同一列名重复或未声明列名均返回退出码 `2`）。
@@ -190,7 +204,7 @@ exportdrift check <contract.json> <csv> --strict --min-matched 2 --min-match-rat
   - 拒绝契约 JSON 中的任何未知字段以及契约内含不可见字符/首尾空白的名称。
 - `--reject-unknown-fields`：单独要求契约 JSON 拒绝任何未知字段（默认宽松模式下仍会主动拦截疑似拼写错误如 `allow_extras`、`delimeter`、`requred` 并提示 `did you mean`，同时兼容 `description` 等元数据字段）。
 - `--no-zero-matches` / `--allow-zero-matches`：显式控制零匹配表头是否阻塞（二者互斥，不可同时传入）。
-- `--min-matched <n>` 与 `--min-match-ratio <0..1>`：设置最低真实匹配规范列数量与最低匹配比例（`min_matched_columns`、`min_match_ratio`）。
+- `--min-matched <n>` 与 `--min-match-ratio <0..1>`：设置最低真实匹配规范列数量与最低匹配比例（`min_matched_columns`、`min_match_ratio`）。按双精度数值直接比较，达到阈值即可通过。任意正阈值都会阻止零匹配。CLI 按原始十进制文本校验范围，超出 [0, 1] 或非零值下溢为零时返回退出码 `2`。
 - **统一严格参数校验与连字符处理（0.6.0 加固）**：子命令统一拒绝缺失参数值、空值、无效数值、将后续标志（如 `--strict`、`--json`）误吞为前一个选项的值、重复的不可重复选项以及互斥选项组合；参数解析失败时直接返回退出码 `2` 且绝不创建任何输出文件或启动巡检。
   - 若选项值以 `-` 开头（如文件名筛选模式 `-*.csv` 或默认值 `-N/A`），请使用 `=` 形式传递：`--name=-*.csv`、`--default=note=-N/A`。
   - 若位置参数文件名以 `-` 开头（如 `-report.csv`），请在位置参数前加入 `--` 终止选项解析：`exportdrift snapshot -- -report.csv` 或 `exportdrift check contract.json -- -report.csv`。
@@ -228,7 +242,7 @@ exportdrift check <contract.json> <csv> --strict --min-matched 2 --min-match-rat
 在调用方的 MoonBit 项目根目录安装：
 
 ```sh
-moon add alexander627gyx-dev/exportdrift@0.8.0
+moon add alexander627gyx-dev/exportdrift@0.8.1
 ```
 
 在调用方的 `moon.pkg` 中导入：
@@ -253,7 +267,7 @@ fn validate_export(contract_json : String, csv : String) -> @drift.Report raise 
 
 ### 用同一份契约检查多份 CSV
 
-从 0.1.5 开始，可以用 `PreparedContract` 在批量导入前解析一次契约，复用规范名和别名索引。每次检查都会生成独立的报告。需要修改列或别名时，仍可使用上面的 `parse_contract` 和 `check_header`，后者会校验修改后的契约。
+从 0.1.5 开始，可以用 `PreparedContract` 在批量导入前解析一次契约，复用规范名和别名索引。每次检查都会生成独立的报告。`prepared.contract()` 返回独立副本，修改其中的列或别名不会更改已建立的索引。需要修改列或别名时，仍可使用上面的 `parse_contract` 和 `check_header`，后者会校验修改后的契约。
 
 ```moonbit
 fn validate_batch(
@@ -322,6 +336,8 @@ fn check_contract_upgrade(old_json : String, new_json : String) -> @drift.Contra
 ```
 
 ### 流式 CSV 列重排与标准化（0.4.0 新增）
+
+`CsvNormalizer` 会在创建时拒绝含 NUL 的默认值，错误信息只标出列名。它会复制默认值配置，每次调用 `stats()` 都会返回独立的表头和警告列表。每份输入使用独立的 `CsvStreamParser` 或 `CsvNormalizer`。传入 `eof=true`、发生错误或取消后，该实例会关闭。请勿在回调中再次调用同一实例的 `feed`。如果处理失败，请丢弃该文件已输出的全部片段。
 
 使用 `CsvNormalizer` 以增量分块方式转换任意大小的 CSV，或使用 `PreparedContract::normalize_csv` 一步完成内存转换：
 
@@ -398,7 +414,9 @@ ExportDrift 的定位非常明确：**专注定期 CSV 导入前的表头契约�
 
 ## 开发历程与 AI 协作透明说明
 
-ExportDrift 自 2026-12-04 立项演进至 `v0.8.0`（37 个有效提交、17 个 Mooncakes 发布版本）。项目在开发过程中使用 AI 编程助手辅助实现、重构与边界测试扩展，需求边界、契约与兼容性语义、对抗缺陷复现以及每次发布的最终验收均由人工主导并负责；核心逻辑全部采用强类型、确定性的纯 MoonBit 实现（按 LF 字节统计 MoonBit 占比 91.52%，40 个 `.mbt` 文件共 417,735 字节，含独立 Python `csv` Oracle 与 SQLite 集成验证脚本），并通过 704 组双方向穷举健全性属性测试、随机分块流式性质测试、独立 Python 标准库 `csv` 差分 Oracle、双后端测试（JS 125 项 / Wasm GC 85 项 / 独立示例 `examples/workflow` 1 项 / `cli_wbtest` 子进程测试 40 项 + `smoke.mjs` 3 项 Node.js 环境检查）、96.06% 全仓覆盖率（纯核心库 98.38%，CI 设全仓 >= 95% 及 12 核心模块逐模块下限）、百万行流式重解析验证与 Ubuntu/Windows 双平台 CI 保障结果可解释、可复现。完整的阶段演进、人机分工与真实踩坑修复复盘见 [docs/development-history.md](docs/development-history.md)，一页式终审验收与一键复现索引见 [docs/acceptance.md](docs/acceptance.md)。
+项目使用 AI 编程助手辅助实现、重构与边界测试。此前各版本的开发记录和分工见 [开发历程](docs/development-history.md)。本轮修复见 [0.8.1 更新日志](CHANGELOG.md)。
+
+`0.8.1` 的本地验证包括 172 项 JS 测试、122 项 Wasm GC 测试和 50 项 CLI 子进程测试。MoonBit 全仓覆盖率为 96.56%（2557/2648）。按仓库中 `.mbt`、`.mjs` 和 `.py` 文件的 LF 字节数统计，MoonBit 占 92.33%。复现命令见 [验收对照表](docs/acceptance.md)。
 
 ## 验证和发布
 

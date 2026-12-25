@@ -22,9 +22,9 @@ extern "js" fn node_write_new_file(path : String, text : String) -> String =
   #|       return "target file already exists (refusing to overwrite)";
   #|     }
   #|     const dir = path.dirname(targetPath);
-  #|     const base = path.basename(targetPath);
-  #|     const nonce = process.pid + "-" + Date.now() + "-" + Math.floor(Math.random() * 1e9);
-  #|     const candidate = path.join(dir, "." + base + ".exportdrift-stage-" + nonce);
+  #|     // Keep the staging name independent of the target component length.
+  #|     const nonce = process.getBuiltinModule("node:crypto").randomUUID();
+  #|     const candidate = path.join(dir, ".exportdrift-stage-" + nonce);
   #|     const fd = fs.openSync(candidate, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
   #|     stagePath = candidate;
   #|     try {
@@ -100,9 +100,9 @@ extern "js" fn node_stream_normalize(
   #|     if (resolvedIn === resolvedOut) {
   #|       return "IO:Output " + JSON.stringify(outputPath) + ": output path must differ from input file";
   #|     }
-  #|     const base = path.basename(outputPath);
-  #|     const nonce = process.pid + "-" + Date.now() + "-" + Math.floor(Math.random() * 1e9);
-  #|     const candidate = path.join(resolvedOutDir, "." + base + ".exportdrift-stage-" + nonce);
+  #|     // Keep the staging name independent of the target component length.
+  #|     const nonce = process.getBuiltinModule("node:crypto").randomUUID();
+  #|     const candidate = path.join(resolvedOutDir, ".exportdrift-stage-" + nonce);
   #|     outFd = fs.openSync(candidate, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
   #|     stagePath = candidate;
   #|

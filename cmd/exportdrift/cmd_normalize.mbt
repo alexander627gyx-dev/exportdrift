@@ -107,7 +107,7 @@ fn parse_normalize_args(
               let col_name = col.to_owned()
               if col_name.is_empty() || is_blank_text(col_name) {
                 raise CliError(
-                  "invalid --default value \{Json(spec).stringify()}: column name must not be empty",
+                  "invalid --default value: column name must not be empty",
                 )
               }
               if defaults.contains(col_name) {
@@ -118,9 +118,7 @@ fn parse_normalize_args(
               defaults[col_name] = val.to_owned()
             }
             None =>
-              raise CliError(
-                "invalid --default value \{Json(spec).stringify()}: expected column=value",
-              )
+              raise CliError("invalid --default value: expected column=value")
           }
           i = next_i
           continue
@@ -179,6 +177,8 @@ fn run_normalize_with_cancel(
   }
   let uninstall = node_install_cancel_hook(() => cancel.cancel())
   let mut write_error : String = ""
+  let mut header_checked = false
+  let output_delimiter = opts.output_delimiter.unwrap_or(prepared.separator())
   let stream_err = node_stream_normalize(
     opts.input_path,
     opts.out_path,
@@ -189,6 +189,13 @@ fn run_normalize_with_cancel(
           chunk,
           eof~,
           out => {
+            // CsvNormalizer emits complete records, including any output BOM.
+            if !header_checked {
+              check_header_size(out, output_delimiter) catch {
+                CliError(reason) => write_error = reason
+              }
+              header_checked = true
+            }
             if write_error.is_empty() {
               let err = write_chunk(out)
               if !err.is_empty() {
@@ -247,7 +254,7 @@ fn run_normalize_with_cancel(
   } else {
     let buf = StringBuilder()
     buf.write_string(
-      "Normalized \{stats.data_rows} data row(s) (\{stats.input_columns} -> \{stats.output_columns} columns, delimiter=\{stats.output_delimiter}) to \{opts.out_path}",
+      "Normalized \{stats.data_rows} data row(s) (\{stats.input_columns} -> \{stats.output_columns} columns, delimiter=\{stats.output_delimiter}) to \{path_for_text(opts.out_path)}",
     )
     for warning in stats.warnings {
       buf.write_string("\nWARNING: \{warning}")

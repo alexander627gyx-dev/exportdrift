@@ -124,9 +124,15 @@ pub fn PreparedContract::separator(self : PreparedContract) -> Delimiter {
 }
 
 ///|
-/// Return the validated contract snapshot held by this prepared contract.
+/// Return an independent snapshot. Both arrays are mutable in the public API.
 pub fn PreparedContract::contract(self : PreparedContract) -> Contract {
-  self.contract
+  {
+    ..self.contract,
+    columns: self.contract.columns.map(col => {
+      ..col,
+      aliases: col.aliases.copy(),
+    }),
+  }
 }
 
 ///|
@@ -198,43 +204,6 @@ pub fn Contract::validate(self : Contract) -> Unit raise ContractError {
 }
 
 ///|
-// The JSON lexer has checked the grammar. A value of exactly one has just
-// one nonzero digit and the exponent shifts it to the units place.
-fn version_is_one(number : String) -> Bool {
-  if number == "1" {
-    return true
-  }
-  let (mantissa, exponent) = match number.find_by(ch => ch is ('e' | 'E')) {
-    Some(i) => (number[:i], number[i + 1:])
-    None => (number[:], ""[:])
-  }
-  let mut digits = 0
-  let mut point = -1
-  let mut one = -1
-  for ch in mantissa {
-    match ch {
-      '.' => point = digits
-      '0' => digits += 1
-      '1' if one < 0 => {
-        digits += 1
-        one = digits
-      }
-      _ => return false
-    }
-  }
-  guard one >= 0 else { return false }
-  let shift = one - (if point < 0 { digits } else { point })
-  // Compare decimal text so even very long exponents cannot overflow.
-  let magnitude = exponent.trim_start(chars="+-0")
-  if shift == 0 {
-    magnitude.is_empty()
-  } else {
-    exponent.has_prefix("-") == (shift < 0) &&
-    magnitude == shift.abs().to_string()[:]
-  }
-}
-
-///|
 /// Decode and validate a JSON contract with an optional leading BOM.
 /// Duplicate object keys and likely field typos are rejected.
 pub fn parse_contract(input : String) -> Contract raise {
@@ -275,24 +244,7 @@ pub fn PreparedContract::parse_with_options(
   input : String,
   options : ContractParseOptions,
 ) -> PreparedContract raise {
-  let content = if input.has_prefix("\u{feff}") { input[1:] } else { input[:] }
-  let json = @json.parse(
-    content,
-    reject_duplicate_keys=true,
-    preserve_number_repr=true,
-  )
-  // Rounding or exponent clamping can change the value in either direction.
-  if json is Object(fields) &&
-    fields.get("version") is Some(Number(value, repr=Some(number))) {
-    let exact = version_is_one(number)
-    if exact && value != 1.0 {
-      fields["version"] = Json(1)
-    } else if !exact && value.trunc() == value {
-      // A future version need not have any of the version-1 fields.
-      // Reject it before attempting to decode that schema.
-      raise InvalidContract("only contract version 1 is supported")
-    }
-  }
+  let json = decode_contract_document(input)
   let key_diags : Array[ContractDiagnostic] = []
   inspect_contract_json_keys(json, key_diags)
   for diag in key_diags {
@@ -335,4 +287,104 @@ pub fn snapshot_header(
   }
   contract.validate()
   contract
+}
+
+///|
+// Compare a lexed JSON number to a non-negative integer without rounding.
+// Compare decimal point positions first, then the significant digits padded
+// with zeros. No expanded decimal string is needed for large exponents.
+fn compare_json_uint(number : String, expected : Int32) -> Int32 {
+  let target = expected.to_string()
+  if number == target {
+    return 0
+  }
+  let (mantissa, exponent) = match number.find_by(ch => ch is ('e' | 'E')) {
+    Some(i) => (number[:i], number[i + 1:])
+    None => (number[:], ""[:])
+  }
+  let mut point = -1
+  let mut digits = 0
+  let mut leading = 0
+  let mut cmp = 0
+  for ch in mantissa {
+    if ch == '-' {
+      continue
+    }
+    if ch == '.' {
+      point = digits
+      continue
+    }
+    if ch == '0' && digits == leading {
+      leading += 1
+    } else if cmp == 0 {
+      let index = digits - leading
+      let other = if index < target.length() {
+        target[index].to_int()
+      } else {
+        '0'.to_int()
+      }
+      cmp = ch.to_int() - other
+    }
+    digits += 1
+  }
+  if digits == leading {
+    return if expected == 0 { 0 } else { -1 }
+  }
+  if number.has_prefix("-") {
+    return -1
+  }
+  if expected == 0 {
+    return 1
+  }
+  if point < 0 {
+    point = digits
+  }
+  let mut shift : Int64 = 0
+  for ch in exponent {
+    if ch is ('-' | '+') {
+      continue
+    }
+    shift = shift * 10L + (ch.to_int() - '0'.to_int()).to_int64()
+    // Larger shifts dominate any representable string length.
+    if shift > 2147483647L {
+      break
+    }
+  }
+  if exponent.has_prefix("-") {
+    shift = -shift
+  }
+  let width = (point - leading).to_int64() + shift
+  if width != target.length().to_int64() {
+    return if width < target.length().to_int64() { -1 } else { 1 }
+  }
+  if cmp == 0 &&
+    digits - leading < target.length() &&
+    target[digits - leading:].any(ch => ch != '0') {
+    return -1
+  }
+  cmp
+}
+
+///|
+// Audit and parse must agree on the version before interpreting v1 fields.
+fn decode_contract_document(input : String) -> Json raise {
+  let content = if input.has_prefix("\u{feff}") { input[1:] } else { input[:] }
+  let json = @json.parse(
+    content,
+    reject_duplicate_keys=true,
+    preserve_number_repr=true,
+  )
+  // Rounding or exponent clamping can change the value in either direction.
+  if json is Object(fields) &&
+    fields.get("version") is Some(Number(value, repr=Some(number))) {
+    let exact = compare_json_uint(number, 1) == 0
+    if exact && value != 1.0 {
+      fields["version"] = Json(1)
+    } else if !exact && value.trunc() == value {
+      // A future version need not have any of the version-1 fields.
+      // Reject it before attempting to decode that schema.
+      raise InvalidContract("only contract version 1 is supported")
+    }
+  }
+  json
 }

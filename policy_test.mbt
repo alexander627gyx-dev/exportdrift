@@ -292,3 +292,38 @@ test "policy checks tab/comma delimiter mismatches, strict contract edge-whitesp
     is Err(@exportdrift.InvalidPolicy(_)),
   )
 }
+
+///|
+test "a minimum ratio never silently admits a smaller match fraction" {
+  let prepared = loose_optional_contract()
+  for
+    (names, limit) in [
+      (["other"], 1.0e-13),
+      (["amount", "note"], 0.5000000000001),
+    ] {
+    let report = prepared.check_header_with_policy(names, {
+      ..@exportdrift.CheckPolicy::default(),
+      min_match_ratio: Some(limit),
+    })
+    assert_false(report.compatible)
+    assert_true(
+      report.issues.any(i => i.code == "min_match_ratio" && i.blocking),
+    )
+  }
+}
+
+///|
+test "JSON ratio boundaries use the original decimal digits on both targets" {
+  for raw in ["0", "0.000e+40", "-0.0"] {
+    assert_eq(@exportdrift.CheckPolicy::parse_match_ratio(raw), 0.0)
+  }
+  for raw in ["1", "10.0E-1", "0.0100e2"] {
+    assert_eq(@exportdrift.CheckPolicy::parse_match_ratio(raw), 1.0)
+  }
+  for raw in ["1.0000000000000001", "1e-9999", "-1e-9999", "null", "\"0.1\""] {
+    let result = Ok(@exportdrift.CheckPolicy::parse_match_ratio(raw)) catch {
+      e => Err(e)
+    }
+    assert_true(result is Err(@exportdrift.InvalidPolicy(_)), msg=raw)
+  }
+}

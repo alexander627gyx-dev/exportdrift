@@ -131,8 +131,8 @@ pub fn PreparedContract::diff(
         name,
         ToJson::to_json(col.required),
         ToJson::to_json(updated.required),
-        updated.required && (old.allow_extra || old.columns.length() > 1),
-        col.required && (next.allow_extra || next.columns.length() > 1),
+        updated.required && old.can_omit_column(),
+        col.required && next.can_omit_column(),
       )
     }
     for alternate in col.aliases {
@@ -200,4 +200,10 @@ pub fn PreparedContract::diff(
     forward_compatible: !changes.any(c => c.breaks_forward),
     changes,
   }
+}
+
+///|
+// A nonempty header can omit a declared field only if another name is valid.
+fn Contract::can_omit_column(self : Contract) -> Bool {
+  self.allow_extra || self.columns.length() > 1
 }

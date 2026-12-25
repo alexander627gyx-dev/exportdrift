@@ -544,3 +544,103 @@ test "scan isolates directory read errors via fault injection and normalize --ou
   let batch_giant = command(["batch", payments, dir, "--json"], 1)
   assert_true(batch_giant.stdout.contains("CSV header exceeds 65536 bytes"))
 }
+
+///|
+test "normalize --out checks encoded header bytes including BOM and output delimiter quoting" {
+  let root = create_workspace()
+  let input = write_fixture(root, "tiny.csv", b"x\n1")
+  let name = "a".repeat(65530) + ";"
+  let schema = write_fixture(
+    root,
+    "schema.json",
+    @utf8.encode(
+      "{\"version\":1,\"delimiter\":\"comma\",\"allow_extra\":false,\"enforce_order\":true,\"columns\":[{\"name\":\"\{name}\",\"required\":true,\"aliases\":[\"x\"]}]}",
+    ),
+  )
+  let exact = root + "/exact.csv"
+  let args = [
+    "normalize", schema, input, "--bom", "--delimiter", "semicolon", "--out", exact,
+  ]
+  ignore(command(args, 0))
+  assert_eq(fixture_contents(exact), Some("\u{feff}\"\{name}\"\n1\n"))
+  let failed = root + "/too-long.csv"
+  args[args.length() - 1] = failed
+  ignore(
+    write_fixture(
+      root,
+      "schema.json",
+      @utf8.encode(
+        fixture_contents(schema).unwrap().replace_all(old=";", new="a;"),
+      ),
+    ),
+  )
+  let result = command(args, 2)
+  assert_true(result.stderr.contains("65536 bytes"))
+  assert_true(fixture_contents(failed) is None)
+  assert_false(has_temp_output(root))
+}
+
+///|
+test "malformed default diagnostics do not echo user data" {
+  for spec in ["=private-marker", "private-marker", "-private-marker"] {
+    let error = command(
+      [
+        "normalize",
+        payments,
+        baseline,
+        "--out",
+        workspace + "/private.csv",
+        "--default",
+        spec,
+      ],
+      2,
+    )
+    assert_true(error.stderr.contains("--default"))
+    assert_false(error.stderr.contains("private-marker"))
+  }
+  let missing = command(
+    ["normalize", payments, baseline, "--out", "--default=note=private-marker"],
+    2,
+  )
+  assert_true(missing.stderr.contains("--out"))
+  assert_false(missing.stderr.contains("private-marker"))
+}
+
+///|
+test "zero-match guidance does not suggest a bypass for missing required columns" {
+  let input = fixture("wrong-schema.csv", "product,price\nA,10\n")
+  let destination = workspace + "/blocked-schema.csv"
+  for flag in [[], ["--allow-zero-matches"]] {
+    let args = ["normalize", payments, input, "--out", destination, "--json"]
+    for arg in flag {
+      args.push(arg)
+    }
+    let result = command(args, 1)
+    let payload = @json.parse(result.stdout)
+    guard payload is { "normalized": false, "error": String(message), .. } else {
+      fail("missing error")
+    }
+    assert_true(message.contains("missing_required"))
+    assert_false(message.contains("--allow-zero-matches"))
+    assert_true(fixture_contents(destination) is None)
+  }
+}
+
+///|
+test "long legal CSV names work with both normalize modes" {
+  let root = workspace
+  for flag in [[], ["--out"]] {
+    let output = root + "/" + "b".repeat(225 + flag.length()) + ".csv"
+    let args = ["normalize", payments, baseline]
+    for arg in flag {
+      args.push(arg)
+    }
+    args.push(output)
+    ignore(command(args, 0))
+    let saved = fixture_contents(output)
+    assert_true(saved is Some(_))
+    ignore(command(args, 2))
+    assert_eq(fixture_contents(output), saved)
+    assert_false(has_temp_output(root))
+  }
+}
