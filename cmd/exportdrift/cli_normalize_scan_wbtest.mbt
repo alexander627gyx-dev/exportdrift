@@ -482,7 +482,7 @@ test "normalize --out enforces record limit and usage documents dual-track seman
 ///|
 test "scan isolates directory read errors via fault injection and normalize --out covers explicit lf/drop" {
   let dir = create_batch_dir("exportdrift-scan-faults-")
-  errdefer remove_dir_recursive(dir)
+  defer remove_dir_recursive(dir)
   ignore(
     write_nested_bytes(
       dir,

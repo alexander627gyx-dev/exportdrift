@@ -452,7 +452,7 @@ test "diff reports both directions but exits for backward incompatibility" {
 ///|
 test "diff --both text formatting covers breaks-both, breaks-forward, column shifts, --out, and CLI edge flags" {
   let dir = create_batch_dir("exportdrift-diff-both-text-")
-  errdefer remove_dir_recursive(dir)
+  defer remove_dir_recursive(dir)
   let old_c = write_nested_bytes(
     dir,
     "old.json",
