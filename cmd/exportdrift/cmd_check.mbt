@@ -3,6 +3,7 @@ priv struct CheckCliOptions {
   contract_path : String
   csv_path : String
   as_json : Bool
+  html_path : String?
   parse_opts : @drift.ContractParseOptions
   policy : @drift.CheckPolicy
 }
@@ -12,6 +13,7 @@ fn parse_check_args(rest : ArrayView[String]) -> CheckCliOptions raise CliError 
   let positional : Array[String] = []
   let seen : Map[String, Bool] = Map([])
   let mut as_json = false
+  let mut html_path : String? = None
   let pb = PolicyBuilder::new()
   let mut after_double_dash = false
   let mut i = 0
@@ -35,6 +37,13 @@ fn parse_check_args(rest : ArrayView[String]) -> CheckCliOptions raise CliError 
         i += 1
         continue
       }
+      if flag == "--html" {
+        mark_unique_option(seen, flag)
+        let (val, next_i) = take_option_value(rest, i, flag, inline_val)
+        html_path = Some(val)
+        i = next_i
+        continue
+      }
       if arg.has_prefix("-") {
         raise CliError("unknown option: \{Json(arg).stringify()}")
       }
@@ -52,6 +61,7 @@ fn parse_check_args(rest : ArrayView[String]) -> CheckCliOptions raise CliError 
     contract_path: positional[0],
     csv_path: positional[1],
     as_json,
+    html_path,
     parse_opts,
     policy,
   }
@@ -64,6 +74,15 @@ fn check_files_with_args(rest : ArrayView[String]) -> Int32 raise {
   let header = read_header(opts.csv_path, contract.separator())
   let report = contract.check_header_with_policy(header, opts.policy) catch {
     @drift.InvalidPolicy(msg) => raise CliError(msg)
+  }
+  if opts.html_path is Some(target) {
+    write_report_safely(
+      target,
+      report.format_html(
+        header=Some(header),
+        contract=Some(contract.contract()),
+      ),
+    )
   }
   if opts.as_json {
     stdout(report.to_json().stringify(indent=2))

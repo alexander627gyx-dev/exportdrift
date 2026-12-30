@@ -6,6 +6,7 @@ priv struct DiffCliOptions {
   direction : @drift.CompatibilityDirection
   fail_on_review : Bool
   out_path : String?
+  html_path : String?
   as_json : Bool
 }
 
@@ -17,6 +18,7 @@ fn parse_diff_args(rest : ArrayView[String]) -> DiffCliOptions raise CliError {
   let mut direction : @drift.CompatibilityDirection = ExistingExports
   let mut fail_on_review = false
   let mut out_path : String? = None
+  let mut html_path : String? = None
   let mut as_json = false
   let mut after_double_dash = false
   let mut i = 0
@@ -72,6 +74,13 @@ fn parse_diff_args(rest : ArrayView[String]) -> DiffCliOptions raise CliError {
           i = next_i
           continue
         }
+        "--html" => {
+          mark_unique_option(seen, flag)
+          let (val, next_i) = take_option_value(rest, i, flag, inline_val)
+          html_path = Some(val)
+          i = next_i
+          continue
+        }
         _ if arg.has_prefix("-") =>
           raise CliError("unknown option: \{Json(arg).stringify()}")
         _ => ()
@@ -90,6 +99,11 @@ fn parse_diff_args(rest : ArrayView[String]) -> DiffCliOptions raise CliError {
       "--both cannot be combined with --direction or --fail-on-review",
     )
   }
+  if out_path is Some(o) && html_path is Some(h) && o == h {
+    raise CliError(
+      "conflicting options: --out and --html must point to different files",
+    )
+  }
   {
     both,
     old_path: positional[0],
@@ -97,6 +111,7 @@ fn parse_diff_args(rest : ArrayView[String]) -> DiffCliOptions raise CliError {
     direction,
     fail_on_review,
     out_path,
+    html_path,
     as_json,
   }
 }
@@ -121,6 +136,9 @@ fn diff_files(opts : DiffCliOptions) -> Int32 raise {
   match opts.out_path {
     Some(target) => write_report_safely(target, rendered)
     None => stdout(rendered)
+  }
+  if opts.html_path is Some(target) {
+    write_report_safely(target, diff.format_html())
   }
   if diff.is_breaking() || (opts.fail_on_review && diff.needs_review()) {
     1

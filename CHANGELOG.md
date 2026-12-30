@@ -1,5 +1,18 @@
 # 更新日志
 
+## 0.9.0 (2026-12-30)
+
+### 纯 MoonBit 离线可视化报告与交互演练
+- 新增纯 MoonBit 可视化渲染核心 [report_html.mbt](report_html.mbt)（原生兼容 `js` 与 `wasm-gc` 双后端、零外部 CDN/JS 依赖、严格 HTML/SVG/Bidi 控制字符转义防 XSS，支持浅色/暗色主题切换）：
+  - `Report::format_html`：单文件表头契约可视化报告，内置**矢量 SVG 二分列映射与冲突连线图**（精确匹配、别名映射、相对顺序交叉、多列争用同一规范字段红色冲突连线、缺失必填列与超宽表头 >48 列截断保护）。
+  - `BatchReport::format_html`：批量目录巡检仪表盘，内置**矢量 SVG 状态分布环形图**、隐私安全契约指纹元数据条、目录扫描故障红框告警、客户端实时状态筛选芯片与关键词搜索，以及 >500 行批量异常优先截断。
+  - `ContractDiff::format_html` 与 `BindingDiff::format_html`：单向分级差异（含 SVG 影响条形图、筛选与迁移建议）与双向规范绑定差异可视化报告。
+  - `render_demo_html`：由核心库实时计算驱动的四标签页交互演练页面（表头映射与歧义拦截对比、批量巡检与故障隔离、契约演进与双向绑定、流式标准化前后表格对照）。
+- CLI 集成（全部复用独占暂存 + `fsync` + 硬链接原子发布，拒绝覆盖已有文件）：
+  - `check`、`batch`、`diff`（含 `--both`）新增 `--html <file>` 选项（保留原退出码语义；`batch` 取消时不写出 HTML；`--out` 与 `--html` 指向同一路径时返回退出码 `2`）。
+  - 新增 `exportdrift demo --html <showcase.html> [--title <text>]` 子命令（[cmd/exportdrift/cmd_demo.mbt](cmd/exportdrift/cmd_demo.mbt)），一键生成可离线双击查看的全功能交互演示页。
+- 测试与质量门禁：新增 [report_html_test.mbt](report_html_test.mbt) 与 [cmd/exportdrift/cli_html_wbtest.mbt](cmd/exportdrift/cli_html_wbtest.mbt)，全仓覆盖率升至 **97%+**，`report_html.mbt`（>= 95%）纳入 CI 13 个核心模块覆盖率下限门禁，MoonBit 语言占比升至 **93.35%**。
+
 ## 0.8.1 (2026-12-25)
 
 - 修复批量文件重试丢失原检查策略、筛选条件和空任务保护的问题，防止未完成的巡检被重试为通过。

@@ -43,7 +43,8 @@ runs:
               "header.mbt": 98, "contract.mbt": 98, "check.mbt": 98,
               "bindings.mbt": 98, "diff_model.mbt": 95, "diff.mbt": 95,
               "batch_filter.mbt": 95, "normalize.mbt": 95, "reorder.mbt": 95,
-              "batch_retry.mbt": 95, "batch.mbt": 95, "policy.mbt": 94
+              "batch_retry.mbt": 95, "batch.mbt": 95, "policy.mbt": 94,
+              "report_html.mbt": 95
             };
             const seen = {};
             let totalPct = null;
@@ -63,7 +64,7 @@ runs:
               if (got === undefined) { console.error("Missing module in coverage report:", mod); process.exit(1); }
               if (got < minPct) { console.error(`Module ${mod} coverage ${got.toFixed(2)}% < ${minPct}%`); process.exit(1); }
             }
-            console.log("All 12 core module coverage floors passed.");
+            console.log("All 13 core module coverage floors passed.");
           ' "$report"
         fi
     - name: Run the examples (js & wasm-gc)

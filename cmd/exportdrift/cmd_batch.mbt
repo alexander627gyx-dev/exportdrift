@@ -9,6 +9,7 @@ priv struct BatchCliOptions {
   exclude_paths : Array[String]
   retry_from : String?
   out_path : String?
+  html_path : String?
   as_json : Bool
   show_progress : Bool
   fail_on_empty : Bool
@@ -29,6 +30,7 @@ fn parse_batch_args(rest : ArrayView[String]) -> BatchCliOptions raise CliError 
   let exclude_paths : Array[String] = []
   let mut retry_from : String? = None
   let mut out_path : String? = None
+  let mut html_path : String? = None
   let mut as_json = false
   let mut show_progress = false
   let mut fail_on_empty = false
@@ -123,6 +125,13 @@ fn parse_batch_args(rest : ArrayView[String]) -> BatchCliOptions raise CliError 
           i = next_i
           continue
         }
+        "--html" => {
+          mark_unique_option(seen, flag)
+          let (val, next_i) = take_option_value(rest, i, flag, inline_val)
+          html_path = Some(val)
+          i = next_i
+          continue
+        }
         _ if arg.has_prefix("-") =>
           raise CliError("unknown option: \{Json(arg).stringify()}")
         _ => ()
@@ -139,6 +148,11 @@ fn parse_batch_args(rest : ArrayView[String]) -> BatchCliOptions raise CliError 
   if retry_from is Some(_) && has_explicit_filter {
     raise CliError(
       "conflicting options: --retry-from cannot be combined with explicit filter options (--ext, --name, --exclude-name, --path, --exclude-path)",
+    )
+  }
+  if out_path is Some(o) && html_path is Some(h) && o == h {
+    raise CliError(
+      "conflicting options: --out and --html must point to different files",
     )
   }
   let final_ext = if match_all_ext {
@@ -159,6 +173,7 @@ fn parse_batch_args(rest : ArrayView[String]) -> BatchCliOptions raise CliError 
     exclude_paths,
     retry_from,
     out_path,
+    html_path,
     as_json,
     show_progress,
     fail_on_empty,
@@ -285,6 +300,9 @@ fn run_batch_with_cancel(
   match opts.out_path {
     Some(target) => write_report_safely(target, rendered)
     None => stdout(rendered)
+  }
+  if opts.html_path is Some(target) {
+    write_report_safely(target, report.format_html())
   }
   if report.all_compatible() {
     0

@@ -13,7 +13,7 @@
 | 目录巡检 | `batch` | `scan` | 生产 ETL、CI 门禁、严格策略、空目录保护、筛选与断点重试请用 `batch`；仅需轻量递归摘要与 `--failures-only` 且希望读取错误返回退出码 `2` 时可用 `scan` |
 | 契约差异 | `diff` | `diff --both` | 常规升级评审、重命名识别、迁移建议与 `--fail-on-review` 请用 `diff`；仅需双向规范绑定布尔结论（向后不兼容返回 `1`、仅向前不兼容返回 `0`）时可用 `diff --both` |
 | 列重排 / 标准化 | `normalize --out` | `normalize <c> <in> <out>` | 需要控制分隔符、行尾、BOM、额外列策略、缺失列默认值、`--strict` 或 JSON 统计时请用 `normalize --out`；仅需保留所有额外列并以 CRLF 无损重排表头列序时可用位置参数形式 |
-| 单文件契约 | `snapshot` / `check` | — | 单一入口，稳定无分支 |
+| 单文件契约 / 可视化演示 | `snapshot` / `check` / `demo --html` | — | `check`、`batch`、`diff` 均原生支持 `--html <file>` 导出离线可视化报告；`demo --html` 一键生成全流程实时演示页 |
 
 ---
 
@@ -28,6 +28,7 @@
 - **批量检查与重试绑定**：`BatchFilter`、`BatchOptions`、`BatchMetadata`、`BatchStatus`、`ScanError`、`BatchSummary`、`BatchReport`、`CancellationToken`、`RetryPlan`、`RetryReportError`、`parse_retry_report`、`extract_failed_paths`、`check_batch*`、`recheck_failed*`
 - **契约差异与双向绑定**：`CompatibilityDirection`、`ChangeImpact`、`ChangeKind`、`ContractChange`、`ContractDiff`、`diff_contracts`、`diff_contract_json`、`BindingChange`、`BindingDiff`、`PreparedContract::diff`
 - **流式标准化与无损重排**：`ExtraColumnsPolicy`、`LineEnding`、`NormalizeOptions`、`NormalizeStats`、`NormalizeError`、`CsvStreamParser`、`CsvNormalizer`、`normalize_csv`、`ReorderError`、`CsvReorderer`、`reorder_csv`
+- **纯 MoonBit 离线可视化报告**：`Report::format_html`、`BatchReport::format_html`、`ContractDiff::format_html`、`BindingDiff::format_html`、`render_demo_html`
 
 ### 2.2 CLI 行为与退出码契约
 - `0`：单文件 `check` 兼容、`batch` 完整通过、`scan` 无错误无漂移（含空目录）、`normalize` 原子发布成功、`diff` 无破坏性变更（启用 `--fail-on-review` 时无人工确认项），或 `diff --both` 无向后不兼容。

@@ -1,6 +1,6 @@
 # ExportDrift · CSV 表头变更检查
 
-> **English summary**: ExportDrift is a zero-dependency MoonBit library (`js` + `wasm-gc`) and CLI that gates recurring CSV imports against versioned JSON header contracts — catching missing/ambiguous columns, checking contract compatibility (`diff`), isolating batch directory failures (`batch`), and streaming-normalizing columns with atomic no-overwrite publishing (`normalize`). Verified with an independent Python stdlib `csv` differential oracle, SQLite end-to-end integration, and `96%+` code coverage across Ubuntu & Windows CI.
+> **English summary**: ExportDrift is a zero-dependency MoonBit library (`js` + `wasm-gc`) and CLI that gates recurring CSV imports against versioned JSON header contracts — catching missing/ambiguous columns, checking contract compatibility (`diff`), isolating batch directory failures (`batch`), streaming-normalizing columns with atomic no-overwrite publishing (`normalize`), and rendering self-contained offline HTML5/SVG visual reports (`--html` / `demo --html`). Verified with an independent Python stdlib `csv` differential oracle, SQLite end-to-end integration, and `97%+` code coverage across Ubuntu & Windows CI.
 
 **快速导航**：[终审验收对照表](docs/acceptance.md) · [1.0 稳定性与入口选型](docs/stability.md) · [架构设计](docs/architecture.md) · [性能基准](docs/benchmarks.md) · [开发历程与 AI 可解释](docs/development-history.md) · [更新日志](CHANGELOG.md)
 
@@ -34,6 +34,16 @@ moon run --target js examples/workflow
 moon run --target wasm-gc examples/workflow
 ```
 
+### 一键打开可视化交互演练（0.9.0 新增）
+
+零外部网络依赖、纯 MoonBit 实时驱动生成的离线 HTML5 + 矢量 SVG 演示页（包含表头冲突 SVG 连线图、批量巡检环形图与实时筛选、契约演进差异、标准化前后表格对照与浅色/暗色主题切换）：
+
+```sh
+moon run --target js cmd/exportdrift -- demo --html /tmp/exportdrift-demo.html
+```
+
+> Windows PowerShell 可将输出路径替换为 `"$env:TEMP\exportdrift-demo.html"`，直接双击用浏览器打开。`check`、`batch` 与 `diff`（含 `--both`）同样支持 `--html <report.html>` 输出离线可视化报告。
+
 ## 构建和测试
 
 在仓库根目录运行以下命令。最后一条命令还会启动实际 CLI 子进程，检查退出码、标准输出、标准错误和输出管道断开的行为。
@@ -55,7 +65,7 @@ node scripts/benchmark.mjs --cli _build/js/release/build/cmd/exportdrift/exportd
 
 > Windows 上若使用 `python` 命令，可将上面两条 `python3` 替换为 `python`；所有验证与基准脚本均仅使用 Python 3 / Node.js 标准库，无需安装任何第三方依赖，结束后自动清理临时目录。
 
-如需复现 CI 的覆盖率报告与 12 个核心模块逐模块下限门禁，请使用包含 `moon_cove.wasm` 的完整工具链，运行以下命令。报告统计进程内测试命中的覆盖点，不包括额外子进程的执行情况。
+如需复现 CI 的覆盖率报告与 13 个核心模块逐模块下限门禁，请使用包含 `moon_cove.wasm` 的完整工具链，运行以下命令。报告统计进程内测试命中的覆盖点，不包括额外子进程的执行情况。
 
 ```sh
 moon coverage clean
@@ -74,18 +84,21 @@ moon run --target js cmd/exportdrift -- check examples/payments-contract.json ex
 moon run --target js cmd/exportdrift -- batch examples/payments-contract.json examples --exclude-name "*broken*" --json
 moon run --target js cmd/exportdrift -- diff examples/payments-contract.json examples/payments-contract.json --json
 moon run --target js cmd/exportdrift -- normalize examples/payments-contract.json examples/payments-renamed.csv --out /tmp/normalized.csv --delimiter semicolon --default note=N/A --json
+moon run --target js cmd/exportdrift -- check examples/payments-contract.json examples/payments-broken.csv --html /tmp/check-broken.html
+moon run --target js cmd/exportdrift -- demo --html /tmp/exportdrift-demo.html
 ```
 
-> 提示：上面 `--out` 示例使用临时路径以避免弄脏仓库工作区；Windows PowerShell 可替换为 `"$env:TEMP\normalized.csv"`，验证后删除即可。
+> 提示：上面 `--out` / `--html` 示例使用临时路径以避免弄脏仓库工作区；Windows PowerShell 可替换为 `"$env:TEMP\..."`，验证后删除即可。
 
 | 命令 | 预期结果 |
 | --- | --- |
 | `snapshot` | 输出严格的 JSON 契约，列默认必填、禁止额外列、要求相对顺序 |
-| `check … payments-renamed.csv --json` | 三个规范字段分别映射到输入列 2、1、3，存在别名、额外列和重排，退出码为 0 |
-| `check … payments-broken.csv` | 两列都指向 `transaction_id`，且缺少 `amount`，退出码为 1 |
-| `batch … examples --exclude-name "*broken*" --json` | 递归扫描目录中符合筛选规则的 CSV，汇总各类状态并隔离单文件失败，全部兼容时退出码为 0 |
-| `diff <old.json> <new.json> [--json]` | 结构化分析两份契约的字段、别名、必填性与策略变更并分级判定兼容性，存在破坏性变更时退出码为 1 |
+| `check … payments-renamed.csv --json` | 三个规范字段分别映射到输入列 2、1、3，存在别名、额外列和重排，退出码为 0（支持 `--html <file>` 导出 SVG 映射连线报告） |
+| `check … payments-broken.csv` | 两列都指向 `transaction_id`，且缺少 `amount`，退出码为 1（加 `--html <file>` 可直观查看红色冲突连线） |
+| `batch … examples --exclude-name "*broken*" --json` | 递归扫描目录中符合筛选规则的 CSV，汇总各类状态并隔离单文件失败，全部兼容时退出码为 0（支持 `--html <file>` 导出环形图与筛选仪表盘） |
+| `diff <old.json> <new.json> [--json]` | 结构化分析两份契约的字段、别名、必填性与策略变更并分级判定兼容性，存在破坏性变更时退出码为 1（支持 `--html <file>`，含 `--both`） |
 | `normalize <contract.json> <csv> --out <out.csv>` | 流式将表头重写为规范名、按契约顺序重排数据列、填充缺失可选列默认值并转换分隔符，安全暂存后原子发布 |
+| `demo --html <showcase.html> [--title <text>]` | 实时运行核心引擎生成四标签页离线交互演示 HTML（SVG 连线图 + 批量仪表盘 + 契约演进 + 标准化对照），退出码为 0 |
 
 可将 `snapshot` 的标准输出保存为 UTF-8 JSON，再添加允许的 `aliases`，按需设置额外列和顺序规则。`snapshot` 接受 `comma`、`semicolon` 或 `tab` 作为可选分隔符。
 
@@ -242,7 +255,7 @@ exportdrift check <contract.json> <csv> --strict --min-matched 2 --min-match-rat
 在调用方的 MoonBit 项目根目录安装：
 
 ```sh
-moon add alexander627gyx-dev/exportdrift@0.8.1
+moon add alexander627gyx-dev/exportdrift@0.9.0
 ```
 
 在调用方的 `moon.pkg` 中导入：
@@ -371,6 +384,19 @@ fn strict_validate(contract_json : String, csv : String) -> @drift.Report raise 
 }
 ```
 
+### 纯 MoonBit 离线 HTML/SVG 可视化报告（0.9.0 新增）
+
+核心库提供 `Report::format_html`、`BatchReport::format_html`、`ContractDiff::format_html`、`BindingDiff::format_html` 与 `render_demo_html`，原生支持 `js` 与 `wasm-gc` 双后端、零外部资源依赖并严格防 XSS：
+
+```moonbit
+fn visual_report(contract_json : String, csv : String) -> String raise {
+  let prepared = @drift.PreparedContract::parse_strict(contract_json)
+  let header = @drift.parse_header(csv, prepared.separator())
+  let report = prepared.check_header_with_policy(header, @drift.CheckPolicy::strict())
+  report.format_html(header=Some(header), contract=Some(prepared.contract()))
+}
+```
+
 ## 相关项目与差异
 
 ExportDrift 的定位非常明确：**专注定期 CSV 导入前的表头契约门禁、契约版本演进分析，以及基于已确认契约的流式列标准化与安全发布**。它与常见 CSV 解析库或通用数据校验框架是**组合互补**而非替代关系：
@@ -397,7 +423,7 @@ ExportDrift 的定位非常明确：**专注定期 CSV 导入前的表头契约�
 - 仅支持契约版本 `1` 与三种显式分隔符（`comma`、`semicolon`、`tab`）。
 - 仅支持 UTF-8 编码文本（可选文件开头单个 UTF-8 BOM）；非 UTF-8 编码会被报告为读取错误。
 - `check` / `batch` / `scan` / `snapshot` 读取单个表头的字节上限为 64 KiB，契约 JSON 上限为 4 MiB；`normalize` 通过 64 KiB 流式读写支持远大于内存的 CSV 文件，并默认限制输入表头 64 KiB、单条逻辑记录 16 MiB（`CsvNormalizer::new` 与 `PreparedContract::reorderer` 均支持自定义上限）。
-- 所有文件写出（`batch --out`、`diff --out`、`normalize --out` 与位置参数 `normalize`）统一采用不覆盖已有目标的硬链接原子发布；在 exFAT、FAT32 或部分不支持硬链接的网络文件系统上会直接报错并清理暂存文件，不回退到可能产生并发覆盖风险的 `rename`。
+- 所有文件写出（`check --html`、`batch --out/--html`、`diff --out/--html`、`demo --html`、`normalize --out` 与位置参数 `normalize`）统一采用不覆盖已有目标的硬链接原子发布；在 exFAT、FAT32 或部分不支持硬链接的网络文件系统上会直接报错并清理暂存文件，不回退到可能产生并发覆盖风险的 `rename`。
 - `batch` 与 `scan` 均跳过目录符号链接以避免循环遍历；`batch` 跟随文件符号链接而 `scan` 跳过文件符号链接。
 - CLI 依赖 Node.js 22.4+（使用 `process.getBuiltinModule`）；核心库（表头解析、契约校验、批量引擎、契约差异、双向绑定、流式标准化、无损列重排与严格策略）纯 MoonBit 实现，并在 `moon.mod` 中显式声明 `supported_targets = "+js+wasm-gc"`。
 
@@ -414,9 +440,9 @@ ExportDrift 的定位非常明确：**专注定期 CSV 导入前的表头契约�
 
 ## 开发历程与 AI 协作透明说明
 
-项目使用 AI 编程助手辅助实现、重构与边界测试。此前各版本的开发记录和分工见 [开发历程](docs/development-history.md)。本轮修复见 [0.8.1 更新日志](CHANGELOG.md)。
+项目使用 AI 编程助手辅助实现、重构与边界测试。此前各版本的开发记录和分工见 [开发历程](docs/development-history.md)。本轮可视化更新见 [0.9.0 更新日志](CHANGELOG.md)。
 
-`0.8.1` 的本地验证包括 172 项 JS 测试、122 项 Wasm GC 测试和 50 项 CLI 子进程测试。MoonBit 全仓覆盖率为 96.56%（2557/2648）。按仓库中 `.mbt`、`.mjs` 和 `.py` 文件的 LF 字节数统计，MoonBit 占 92.33%。复现命令见 [验收对照表](docs/acceptance.md)。
+`0.9.0` 的本地验证包括 176 项 JS 测试、125 项 Wasm GC 测试和 51 项 CLI 子进程测试（另含 `examples/workflow` 双后端测试、87 项 Python `csv` Oracle 核验与 SQLite 端到端集成）。MoonBit 全仓覆盖率为 **97.02%**（3284/3385，其中 `report_html.mbt` 98.56%）。按仓库中 `.mbt`、`.mjs` 和 `.py` 文件的 LF 字节数统计，MoonBit 占 **93.35%**（44 个 `.mbt` 文件）。复现命令见 [验收对照表](docs/acceptance.md)。
 
 ## 验证和发布
 

@@ -18,6 +18,7 @@ exportdrift (core library, supported_targets = "+js+wasm-gc")
 ├── normalize.mbt    # 流式 RFC 4180 解析器 CsvStreamParser（含字节上限）与增量标准化引擎 CsvNormalizer（含 closed 守卫）
 ├── reorder.mbt      # 流式无损列重排引擎 CsvReorderer（保留额外列、CRLF、严格表头/记录上限与 closed 守卫）
 ├── policy.mbt       # 严格模式 CheckPolicy、契约未知字段与拼写检测、分隔符错配与异常名称诊断
+├── report_html.mbt  # 纯 MoonBit 离线 HTML5/SVG 可视化报告引擎（二分列映射图、环形图、交互筛选与演示页）
 └── property_test.mbt # 纯 MoonBit 性质测试（随机分块等价性、契约往返确定性、幂等性与边界回归）
 
 cmd/exportdrift (CLI executable, js / Node.js 22.4+)
@@ -26,13 +27,14 @@ cmd/exportdrift (CLI executable, js / Node.js 22.4+)
 ├── io_publish.mbt   # 独占暂存 + fsync + 硬链接原子发布、错误脱敏与 64 KiB 流式标准化读写
 ├── args.mbt         # 统一参数扫描器、PolicyBuilder、重复/互斥/数值/连字符参数校验
 ├── cmd_snapshot.mbt # snapshot 子命令
-├── cmd_check.mbt    # check 子命令与终端报告渲染
-├── cmd_batch.mbt    # batch 子命令（含筛选、重试与进度/取消）
-├── cmd_diff.mbt     # diff 子命令分发（单向分级与双向绑定）
+├── cmd_check.mbt    # check 子命令、终端报告渲染与 --html SVG 报告输出
+├── cmd_batch.mbt    # batch 子命令（含筛选、重试、进度/取消与 --html 仪表盘输出）
+├── cmd_diff.mbt     # diff 子命令分发（单向分级、双向绑定与 --html 输出）
 ├── cmd_normalize.mbt # normalize --out 流式标准化子命令
+├── cmd_demo.mbt     # demo --html 一键实时交互演练页生成子命令
 ├── operations.mbt   # 轻量递归巡检 scan（--failures-only）、双向绑定对比 diff --both 与位置参数无损重排
-├── main.mbt         # 精简 CLI 入口（usage、run 命令分发与 execute，97 行）
-└── cli_*_wbtest.mbt # 按领域拆分的 5 个白盒测试模块（helpers / core / batch / diff_args / normalize_scan）
+├── main.mbt         # 精简 CLI 入口（usage、run 命令分发与 execute）
+└── cli_*_wbtest.mbt # 按领域拆分的 6 个白盒测试模块（helpers / core / batch / diff_args / normalize_scan / html）
 
 scripts/ & examples/integrations/ (external verification & ecosystem adapters)
 ├── scripts/verify_oracle.py                    # 零依赖 Python 标准库 csv 独立差分 Oracle
@@ -40,6 +42,12 @@ scripts/ & examples/integrations/ (external verification & ecosystem adapters)
 ├── examples/integrations/sqlite_pipeline.py    # 零依赖 ExportDrift -> SQLite 端到端入库门禁示例
 └── examples/integrations/github-actions-gate.yml # 下游仓库可复制 CI 门禁工作流模板
 ```
+
+## 纯 MoonBit 离线可视化引擎设计（0.9.0）
+
+1. **零外链与双后端可用**：[report_html.mbt](../report_html.mbt) 完全使用纯 MoonBit 字符串与矢量 SVG 几何计算生成离线自包含 HTML5 文档，原生运行在 `js` 与 `wasm-gc` 双后端；所有样式与极简交互脚本内联在单文件内，无需网络请求。
+2. **安全边界与防 XSS / 防超宽卡顿**：`escape_html` 统一转义 `&`、`<`、`>`、`"`、`'` 及 C0/C1/Bidi 控制字符，前端交互脚本仅通过 DOM `hidden` 与 `classList` 操作节点、绝不拼接 `innerHTML`；SVG 二分连线图限制最多渲染 48 个列节点并采用交叉曲线防重叠标签偏移，批量表格限制渲染 500 行且优先展示全部异常文件。
+3. **原子不覆盖发布**：CLI 的 `--html`（`check` / `batch` / `diff` / `demo`）统一复用 `write_report_safely`，与 `--out` 相同路径时前置报错退出码 `2`，取消任务时绝不发布不完整 HTML。
 
 ## 工程结构拆分与独立验证建设（0.8.0）
 

@@ -140,6 +140,9 @@ fn compare_bindings(opts : DiffCliOptions) -> Int32 raise {
     Some(path) => write_report_safely(path, rendered)
     None => stdout(rendered)
   }
+  if opts.html_path is Some(path) {
+    write_report_safely(path, diff.format_html())
+  }
   if diff.backward_compatible {
     0
   } else {
