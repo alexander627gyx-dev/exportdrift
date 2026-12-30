@@ -10,4 +10,7 @@ if (major < 22 || (major === 22 && minor < 4) || typeof process.getBuiltinModule
 const result = spawnSync('moonc', ['-v'], { encoding: 'utf8' });
 if (result.error) throw result.error;
 console.log([result.stdout, result.stderr].join('\n').trim());
-if (!supported(result)) throw Error('ExportDrift requires moonc 1.0.0-rc1 or newer.');
+if (!supported(result)) {
+  console.error('ExportDrift requires moonc >= 1.0.0-rc3');
+  process.exitCode = 1;
+}

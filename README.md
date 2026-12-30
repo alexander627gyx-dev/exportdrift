@@ -1,6 +1,6 @@
 # ExportDrift · CSV 表头变更检查
 
-> **English summary**: ExportDrift is a zero-dependency MoonBit library (`js` + `wasm-gc`) and CLI that gates recurring CSV imports against versioned JSON header contracts — catching missing/ambiguous columns, checking contract compatibility (`diff`), isolating batch directory failures (`batch`), streaming-normalizing columns with atomic no-overwrite publishing (`normalize`), and rendering self-contained offline HTML5/SVG visual reports (`--html` / `demo --html`). Verified with an independent Python stdlib `csv` differential oracle, SQLite end-to-end integration, and `97%+` code coverage across Ubuntu & Windows CI.
+> **English summary**: ExportDrift is a zero-dependency MoonBit library (`js` + `wasm-gc`) and CLI that gates recurring CSV imports against versioned JSON header contracts — catching missing/ambiguous columns, checking contract compatibility (`diff`), isolating batch directory failures (`batch`), streaming-normalizing columns with atomic no-overwrite publishing (`normalize`), and rendering self-contained offline HTML5/SVG visual reports (`--html` / `demo --html`). Verified with an independent Python stdlib `csv` differential oracle, SQLite end-to-end integration, and dual-platform CI on Ubuntu and Windows, and a JS coverage check on Ubuntu.
 
 **快速导航**：[终审验收对照表](docs/acceptance.md) · [1.0 稳定性与入口选型](docs/stability.md) · [架构设计](docs/architecture.md) · [性能基准](docs/benchmarks.md) · [开发历程与 AI 可解释](docs/development-history.md) · [更新日志](CHANGELOG.md)
 
@@ -8,11 +8,12 @@ ExportDrift 是一个 MoonBit 库和命令行工具，在定期导入 CSV 前检
 
 ## 快速开始
 
-安装 [MoonBit 工具链](https://www.moonbitlang.com/download)（`moonc` 1.0.0-rc1 或更新版）、Node.js 22.4+ 和 Git。以下命令下载源码并运行内置批量示例，无需安装 npm 依赖。
+安装 [MoonBit 工具链](https://www.moonbitlang.com/download)（`moonc >= 1.0.0-rc3`）、Node.js 22.4+ 和 Git。以下命令下载源码并运行内置批量示例，无需安装 npm 依赖。
 
 ```sh
 git clone https://github.com/alexander627gyx-dev/exportdrift.git
 cd exportdrift
+moon version --all
 node scripts/check-version.mjs
 moon run --target js examples/batch
 ```

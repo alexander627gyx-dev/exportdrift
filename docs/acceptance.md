@@ -4,6 +4,18 @@
 
 ExportDrift 在 CSV 入库前检查表头。它按契约识别别名，拒绝歧义映射，支持批量巡检、契约差异分析、流式标准化以及纯 MoonBit 离线 HTML5/SVG 可视化报告。业务字段的取值与类型仍由下游验证。
 
+## 送审环境复核
+
+送审分支 `main` 要求 `moonc >= 1.0.0-rc3`。Windows 与 Ubuntu CI 均运行下列版本测试和编译器检查。请在送审快照的仓库根目录复现，已发布的 `v0.9.1` 标签和 Mooncakes 包保留原内容。
+
+```sh
+moon version --all
+node --test scripts/check-version.test.mjs
+node scripts/check-version.mjs
+```
+
+本地使用 `moonc v1.0.0-rc3+59b6157b9` 验证。检查脚本读取 `moonc -v`，拒绝 rc1、rc2、冲突版本和失败的命令，接受 rc3、更高编号的候选版及后续正式版。仍需 Node.js 22.4 或更新版。
+
 ## 先看一次可视化演练与实际导入
 
 在源码根目录运行以下命令即可一键生成包含 SVG 列映射冲突连线图、批量巡检环形图、契约差异和标准化对照的离线交互页面，并验证 SQLite 端到端入库门禁（Windows 可将 `/tmp/exportdrift-demo.html` 换为 `"$env:TEMP\exportdrift-demo.html"`，用 `python` 代替 `python3`）：
@@ -29,7 +41,7 @@ python3 examples/integrations/sqlite_pipeline.py _build/js/debug/build/cmd/expor
 
 | 验收项 | 证据与复核方法 |
 | --- | --- |
-| MoonBit 实现与编译器 | [模块清单](../moon.mod) 声明 JS 与 Wasm GC。最低要求为 `moonc 1.0.0-rc1`，已在 `rc1` 与 `rc3`（CI 双平台）验证。44 个 `.mbt` 文件，按 `.mbt`、`.mjs`、`.py` 的 LF 字节数统计，MoonBit 占 **93.35%**（545,007 / 583,829 字节）。 |
+| MoonBit 实现与编译器 | [模块清单](../moon.mod) 声明 JS 与 Wasm GC。历史验证使用过 rc1 和 rc3。当前送审最低版本为 `moonc 1.0.0-rc3`。44 个 `.mbt` 文件，按 `.mbt`、`.mjs`、`.py` 的 LF 字节数统计，MoonBit 占 **93.35%**（545,007 / 583,829 字节）。 |
 | 公开仓库与提交 | [版本历史](https://github.com/alexander627gyx-dev/exportdrift/commits/main/) 截至 `v0.9.0` 共 41 次提交。[更新日志](../CHANGELOG.md) 记录各阶段演进、0.8.1 加固与 0.9.0 可视化引擎。 |
 | 源码结构与核心功能 | [架构](architecture.md) 与 [接口约定](stability.md) 说明 SDK、可视化引擎 [report_html.mbt](../report_html.mbt) 和 CLI 分工。核心库零第三方包依赖，离线可视化无需外部 CDN。 |
 | 安装与使用 | [README](../README.md) 给出包安装、示例、参数、`--html` / `demo --html` 与退出码。CLI 需要 Node.js 22.4+。文件发布依赖硬链接，目标存在或文件系统不支持时会报错。 |
