@@ -147,6 +147,18 @@ test "BatchReport::format_html renders donut chart, scan errors, truncation, and
   )
   let mix_html = mix_batch.format_html()
   assert_true(mix_html.contains("INCOMPLETE SCAN"))
+  assert_true(mix_html.contains("25.0%"))
+  assert_true(mix_html.contains("1/4 兼容"))
+  assert_true(mix_html.contains("巡检范围不完整"))
+  assert_true(mix_html.contains("目录故障单独统计"))
+  let only_dir = prepared
+    .check_batch_with_options([], _ => Header(["id"]), scan_errors=[
+      { path: "locked", kind: "directory_read_error", error: "EACCES", },
+    ])
+    .format_html()
+  assert_true(only_dir.contains("暂无数据"))
+  assert_false(only_dir.contains("0/0 兼容"))
+  assert_true(only_dir.contains("目录扫描故障"))
   assert_true(mix_html.contains("目录扫描故障"))
   assert_true(mix_html.contains("sub/&lt;locked&gt;"))
   assert_true(mix_html.contains("EACCES &lt;secret&gt;"))
@@ -163,7 +175,7 @@ test "BatchReport::format_html renders donut chart, scan errors, truncation, and
   })
   let empty_html = empty_batch.format_html()
   assert_true(empty_html.contains("EMPTY BLOCKED"))
-  assert_true(empty_html.contains("0.0%"))
+  assert_true(empty_html.contains("暂无数据"))
   assert_true(empty_html.contains("本次巡检未包含已处理文件"))
 
   // 5. Cancelled batch.
@@ -218,6 +230,43 @@ test "ContractDiff::format_html, BindingDiff::format_html, and render_demo_html 
   let mixed_diff = @exportdrift.diff_contract_json(c1, c2)
   let mixed_html = mixed_diff.format_html()
   assert_true(mixed_html.contains("BREAKING"))
+  assert_true(mixed_html.contains("用新契约检查旧文件"))
+  assert_true(mixed_html.contains("查看原始诊断与建议"))
+  let reverse = @exportdrift.diff_contract_json(
+    c1,
+    c2,
+    direction=DownstreamConsumer,
+  )
+  assert_true(reverse.format_html().contains("用旧契约检查新文件"))
+  let cases : Array[(@exportdrift.ChangeKind, String)] = [
+    (DelimiterChanged, "分隔符"),
+    (AllowExtraChanged, "额外列"),
+    (EnforceOrderChanged, "列顺序"),
+    (FieldAdded, "新增字段"),
+    (FieldRemoved, "移除字段"),
+    (FieldRenamed, "规范字段改名"),
+    (RenameCandidate, "疑似字段改名"),
+    (FieldOrderChanged, "字段顺序改变"),
+    (RequiredChanged, "必填要求"),
+    (AliasAdded, "新增别名「&lt;x&gt;」"),
+    (AliasRemoved, "移除字段别名"),
+    (AliasReassigned, "改指其他字段"),
+  ]
+  for item in cases {
+    let (kind, expected) = item
+    let ch = {
+      ..mixed_diff.changes[0],
+      kind,
+      new_value: Some("<x>"),
+      detail: "<raw>",
+      migration: "<hint>",
+    }
+    let sample = { ..mixed_diff, changes: [ch], }.format_html()
+    assert_true(sample.contains(expected))
+    assert_true(sample.contains("&lt;raw&gt;"))
+    assert_true(sample.contains("&lt;hint&gt;"))
+    assert_false(sample.contains("<x>"))
+  }
   assert_true(mixed_html.contains("影响级别分布（SVG）"))
   assert_true(mixed_html.contains("data-sev=\"breaking\""))
   assert_true(mixed_html.contains("data-sev=\"manual_review\""))
@@ -247,8 +296,8 @@ test "ContractDiff::format_html, BindingDiff::format_html, and render_demo_html 
   let pa = @exportdrift.PreparedContract::parse_strict(c_order_a)
   let pb = @exportdrift.PreparedContract::parse_strict(c_order_b)
   let shift_html = pa.diff(pb).format_html()
-  assert_true(shift_html.contains("breaks backward"))
-  assert_true(shift_html.contains("col 1 → 2"))
+  assert_true(shift_html.contains("向后不兼容"))
+  assert_true(shift_html.contains("列 1 → 2"))
   let c_closed =
     #|{"version":1,"delimiter":"comma","allow_extra":false,"enforce_order":true,
     #| "columns":[{"name":"id","aliases":[],"required":true}]}
@@ -259,7 +308,7 @@ test "ContractDiff::format_html, BindingDiff::format_html, and render_demo_html 
   let p_relaxed = @exportdrift.PreparedContract::parse_strict(c_relaxed)
   let back_only_html = p_closed.diff(p_relaxed).format_html()
   assert_true(back_only_html.contains("BACKWARD ONLY"))
-  assert_true(back_only_html.contains("breaks forward"))
+  assert_true(back_only_html.contains("向前不兼容"))
 
   // Full interactive demo HTML computed live by core engine.
   let demo = @exportdrift.render_demo_html(title="Live <Demo>")
@@ -268,6 +317,9 @@ test "ContractDiff::format_html, BindingDiff::format_html, and render_demo_html 
   assert_true(demo.contains("tab-check"))
   assert_true(demo.contains("tab-batch"))
   assert_true(demo.contains("tab-diff"))
+  assert_true(demo.contains("40.0%"))
+  assert_true(demo.contains("2/5 兼容"))
+  assert_true(demo.contains("「transaction_id」新增别名「order_id」"))
   assert_true(demo.contains("tab-norm"))
   assert_true(demo.contains("CONFLICT (ambiguous)"))
   assert_true(demo.contains("2026-12/restricted"))

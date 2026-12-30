@@ -761,22 +761,22 @@ fn render_donut_svg(
   incompatible : Int32,
   parse_errors : Int32,
   read_errors : Int32,
-  scan_errors : Int32,
 ) -> String {
-  let total = compatible +
-    incompatible +
-    parse_errors +
-    read_errors +
-    scan_errors
+  let total = compatible + incompatible + parse_errors + read_errors
   let circ = 326.7256
-  let pct = if total > 0 {
-    compatible.to_double() * 100.0 / total.to_double()
+  let ratio = if total > 0 {
+    "\{compatible}/\{total} 兼容"
   } else {
-    0.0
+    "未处理文件"
+  }
+  let pct = if total > 0 {
+    format_one_decimal(compatible.to_double() * 100.0 / total.to_double()) + "%"
+  } else {
+    "暂无数据"
   }
   let buf = StringBuilder()
   buf.write_string(
-    "<svg viewBox=\"0 0 156 156\" width=\"156\" height=\"156\" role=\"img\" aria-label=\"Batch Status Distribution\">",
+    "<svg viewBox=\"0 0 156 156\" width=\"156\" height=\"156\" role=\"img\" aria-label=\"已处理文件通过率\">",
   )
   buf.write_string(
     "<circle cx=\"78\" cy=\"78\" r=\"52\" fill=\"none\" stroke=\"var(--border)\" stroke-width=\"18\"/>",
@@ -787,7 +787,6 @@ fn render_donut_svg(
       (incompatible, "#e11d48"),
       (parse_errors, "#d97706"),
       (read_errors, "#7c3aed"),
-      (scan_errors, "#dc2626"),
     ]
     let mut offset = 0.0
     for seg in segs {
@@ -805,10 +804,10 @@ fn render_donut_svg(
     }
   }
   buf.write_string(
-    "<text x=\"78\" y=\"74\" text-anchor=\"middle\" font-size=\"20\" font-weight=\"800\" fill=\"currentColor\">\{format_one_decimal(pct)}%</text>",
+    "<text x=\"78\" y=\"74\" text-anchor=\"middle\" font-size=\"20\" font-weight=\"800\" fill=\"currentColor\">\{pct}</text>",
   )
   buf.write_string(
-    "<text x=\"78\" y=\"94\" text-anchor=\"middle\" font-size=\"11\" fill=\"currentColor\" opacity=\"0.65\">\{compatible}/\{total} 兼容</text>",
+    "<text x=\"78\" y=\"94\" text-anchor=\"middle\" font-size=\"11\" fill=\"currentColor\" opacity=\"0.65\">\{ratio}</text>",
   )
   buf.write_string("</svg>")
   buf.to_string()
@@ -845,9 +844,7 @@ fn render_batch_section(report : BatchReport) -> String {
   )
   buf.write_string("</div>")
 
-  buf.write_string(
-    "<section class=\"card\"><h2>状态分布与巡检元数据</h2>",
-  )
+  buf.write_string("<section class=\"card\"><h2>已处理文件通过率</h2>")
   buf.write_string(
     "<div style=\"display:flex;flex-wrap:wrap;gap:24px;align-items:center\">",
   )
@@ -857,7 +854,6 @@ fn render_batch_section(report : BatchReport) -> String {
       s.incompatible,
       s.parse_errors,
       s.read_errors,
-      s.scan_errors,
     ),
   )
   buf.write_string("<div style=\"flex:1;min-width:260px\">")
@@ -875,9 +871,13 @@ fn render_batch_section(report : BatchReport) -> String {
     "<span><i class=\"dot\" style=\"background:#7c3aed\"></i>读取失败 (\{s.read_errors})</span>",
   )
   buf.write_string(
-    "<span><i class=\"dot\" style=\"background:#dc2626\"></i>目录扫描失败 (\{s.scan_errors})</span>",
+    "</div><div class=\"legend\">通过率按已处理文件计算，含解析和读取失败的文件。目录故障单独统计。</div>",
   )
-  buf.write_string("</div>")
+  if !s.complete {
+    buf.write_string(
+      "<div class=\"note\">巡检范围不完整，请勿将此比例视为全部文件的结果。</div>",
+    )
+  }
   buf.write_string("<div class=\"meta-bar\">")
   buf.write_string(
     "<span class=\"chip\">fingerprint: \{escape_html(m.contract_fingerprint)}</span>",
@@ -1076,27 +1076,90 @@ pub fn BatchReport::format_html(
 }
 
 ///|
+// Keep the original diagnostics available for exact comparisons with CLI output.
+fn change_guidance(ch : ContractChange) -> (String, String) {
+  match ch.kind {
+    DelimiterChanged =>
+      (
+        "CSV 分隔符已改变", "同步更新导出和读取配置，用包含引号的样本复验。",
+      )
+    AllowExtraChanged =>
+      (
+        "额外列的接收规则已改变", "检查导出中是否含有契约未声明的列。",
+      )
+    EnforceOrderChanged =>
+      (
+        "列顺序的校验规则已改变", "检查按位置读取的程序，并验证乱序样本。",
+      )
+    FieldAdded =>
+      (
+        "新增字段", "核对旧文件能否提供该列，以及缺失时是否允许填入默认值。",
+      )
+    FieldRemoved =>
+      (
+        "移除字段", "确认下游已停止引用该列，并检查旧文件的额外列限制。",
+      )
+    FieldRenamed =>
+      (
+        "规范字段改名", "检查旧列名能否通过别名匹配，并更新下游字段引用。",
+      )
+    RenameCandidate =>
+      (
+        "疑似字段改名", "确认两列含义相同后，再将旧列名注册为新字段的别名。",
+      )
+    FieldOrderChanged =>
+      (
+        "字段顺序改变", "核对依赖列位置的导入逻辑，按新顺序试导入。",
+      )
+    RequiredChanged =>
+      (
+        "字段必填要求改变", "用缺少该列的文件验证新旧契约的处理结果。",
+      )
+    AliasAdded => {
+      let alias_name = ch.new_value.unwrap_or("新增别名")
+      let field = ch.fields.join("、")
+      (
+        "「\{field}」新增别名「\{alias_name}」",
+        "检查文件是否同时含有「\{alias_name}」和「\{field}」或该字段的其他别名。若同时出现，多列会争用同一字段，请先消除冲突。",
+      )
+    }
+    AliasRemoved =>
+      (
+        "移除字段别名", "检查仍在使用旧别名的文件，改为规范列名后复验。",
+      )
+    AliasReassigned =>
+      (
+        "同一列名改指其他字段", "核对新旧字段含义，避免将原有数据导入错误的列。",
+      )
+  }
+}
+
+///|
 fn render_diff_section(diff : ContractDiff) -> String {
+  let direction = match diff.summary.direction {
+    ExistingExports => "用新契约检查旧文件"
+    DownstreamConsumer => "用旧契约检查新文件"
+  }
   let s = diff.summary
   let buf = StringBuilder()
 
   buf.write_string("<div class=\"kpis\">")
   buf.write_string(
-    "<div class=\"kpi kpi-accent\"><div class=\"kpi-label\">评估方向</div><div class=\"kpi-val\" style=\"font-size:16px;padding-top:6px\">\{escape_html(s.direction.label())}</div></div>",
+    "<div class=\"kpi kpi-accent\"><div class=\"kpi-label\">评估方向</div><div class=\"kpi-val\" style=\"font-size:16px;padding-top:6px\">\{direction}</div></div>",
   )
   buf.write_string(
     "<div class=\"kpi\"><div class=\"kpi-label\">总变更数</div><div class=\"kpi-val\">\{s.total_changes}</div></div>",
   )
   let brk_cls = if s.breaking > 0 { "kpi-bad" } else { "kpi-ok" }
   buf.write_string(
-    "<div class=\"kpi \{brk_cls}\"><div class=\"kpi-label\">破坏性变更 (Breaking)</div><div class=\"kpi-val\">\{s.breaking}</div></div>",
+    "<div class=\"kpi \{brk_cls}\"><div class=\"kpi-label\">破坏性变更</div><div class=\"kpi-val\">\{s.breaking}</div></div>",
   )
   let rev_cls = if s.manual_review > 0 { "kpi-warn" } else { "kpi-ok" }
   buf.write_string(
-    "<div class=\"kpi \{rev_cls}\"><div class=\"kpi-label\">需人工确认 (Review)</div><div class=\"kpi-val\">\{s.manual_review}</div></div>",
+    "<div class=\"kpi \{rev_cls}\"><div class=\"kpi-label\">需人工确认</div><div class=\"kpi-val\">\{s.manual_review}</div></div>",
   )
   buf.write_string(
-    "<div class=\"kpi kpi-ok\"><div class=\"kpi-label\">兼容变更 (Compatible)</div><div class=\"kpi-val\">\{s.compatible}</div></div>",
+    "<div class=\"kpi kpi-ok\"><div class=\"kpi-label\">兼容变更</div><div class=\"kpi-val\">\{s.compatible}</div></div>",
   )
   buf.write_string("</div>")
 
@@ -1141,13 +1204,13 @@ fn render_diff_section(diff : ContractDiff) -> String {
       "<button class=\"btn active\" type=\"button\" data-filter-btn=\"all\">全部 (\{s.total_changes})</button>",
     )
     buf.write_string(
-      "<button class=\"btn\" type=\"button\" data-filter-btn=\"breaking\">Breaking (\{s.breaking})</button>",
+      "<button class=\"btn\" type=\"button\" data-filter-btn=\"breaking\">破坏性变更 (\{s.breaking})</button>",
     )
     buf.write_string(
-      "<button class=\"btn\" type=\"button\" data-filter-btn=\"manual_review\">ManualReview (\{s.manual_review})</button>",
+      "<button class=\"btn\" type=\"button\" data-filter-btn=\"manual_review\">需人工确认 (\{s.manual_review})</button>",
     )
     buf.write_string(
-      "<button class=\"btn\" type=\"button\" data-filter-btn=\"compatible\">Compatible (\{s.compatible})</button>",
+      "<button class=\"btn\" type=\"button\" data-filter-btn=\"compatible\">兼容变更 (\{s.compatible})</button>",
     )
     buf.write_string(
       "</div><input class=\"search\" type=\"search\" data-filter-search placeholder=\"筛选字段或变更原因...\"/></div>",
@@ -1159,7 +1222,19 @@ fn render_diff_section(diff : ContractDiff) -> String {
         ManualReview => "badge-warn"
         Compatible => "badge-ok"
       }
-      let hay = sev +
+      let (headline, advice) = change_guidance(ch)
+      let impact = match ch.impact {
+        Breaking => "破坏性变更"
+        ManualReview => "需人工确认"
+        Compatible => "兼容变更"
+      }
+      let hay = headline +
+        " " +
+        advice +
+        " " +
+        impact +
+        " " +
+        sev +
         " " +
         ch.kind.label() +
         " " +
@@ -1170,9 +1245,7 @@ fn render_diff_section(diff : ContractDiff) -> String {
         "<div class=\"diff-item\" data-sev=\"\{sev}\" data-filter-row data-status=\"\{sev}\" data-haystack=\"\{escape_html(hay)}\">",
       )
       buf.write_string("<div class=\"diff-head\">")
-      buf.write_string(
-        "<span class=\"badge \{badge_cls}\">\{escape_html(sev)}</span>",
-      )
+      buf.write_string("<span class=\"badge \{badge_cls}\">\{impact}</span>")
       buf.write_string("<code>\{escape_html(ch.kind.label())}</code>")
       for f in ch.fields {
         buf.write_string("<span class=\"chip\">\{escape_html(f)}</span>")
@@ -1188,9 +1261,9 @@ fn render_diff_section(diff : ContractDiff) -> String {
           buf.write_string("<span class=\"chip\">+\{escape_html(n)}</span>")
         (None, None) => ()
       }
-      buf.write_string("</div><div>\{escape_html(ch.detail)}</div>")
+      buf.write_string("</div><div>\{escape_html(headline)}</div>")
       buf.write_string(
-        "<div class=\"diff-mig\">迁移建议：\{escape_html(ch.migration)}</div></div>",
+        "<div class=\"diff-mig\">迁移建议：\{escape_html(advice)}</div><details><summary>查看原始诊断与建议</summary><p>\{escape_html(ch.detail)}</p><p>\{escape_html(ch.migration)}</p></details></div>",
       )
     }
   }
@@ -1233,14 +1306,14 @@ fn render_binding_diff_section(diff : BindingDiff) -> String {
   let buf = StringBuilder()
   buf.write_string("<div class=\"kpis\">")
   let back_cls = if diff.backward_compatible { "kpi-ok" } else { "kpi-bad" }
-  let back_txt = if diff.backward_compatible { "YES" } else { "NO" }
+  let back_txt = if diff.backward_compatible { "是" } else { "否" }
   let fwd_cls = if diff.forward_compatible { "kpi-ok" } else { "kpi-bad" }
-  let fwd_txt = if diff.forward_compatible { "YES" } else { "NO" }
+  let fwd_txt = if diff.forward_compatible { "是" } else { "否" }
   buf.write_string(
-    "<div class=\"kpi \{back_cls}\"><div class=\"kpi-label\">向后兼容 (Backward)</div><div class=\"kpi-val\">\{back_txt}</div></div>",
+    "<div class=\"kpi \{back_cls}\"><div class=\"kpi-label\">向后兼容</div><div class=\"kpi-val\">\{back_txt}</div></div>",
   )
   buf.write_string(
-    "<div class=\"kpi \{fwd_cls}\"><div class=\"kpi-label\">向前兼容 (Forward)</div><div class=\"kpi-val\">\{fwd_txt}</div></div>",
+    "<div class=\"kpi \{fwd_cls}\"><div class=\"kpi-label\">向前兼容</div><div class=\"kpi-val\">\{fwd_txt}</div></div>",
   )
   buf.write_string(
     "<div class=\"kpi kpi-accent\"><div class=\"kpi-label\">绑定差异条目</div><div class=\"kpi-val\">\{diff.changes.length()}</div></div>",
@@ -1260,18 +1333,18 @@ fn render_binding_diff_section(diff : BindingDiff) -> String {
     )
     for ch in diff.changes {
       let (cls, label) = match (ch.breaks_backward, ch.breaks_forward) {
-        (true, true) => ("badge-bad", "breaks both")
-        (true, false) => ("badge-bad", "breaks backward")
-        (false, true) => ("badge-warn", "breaks forward")
-        _ => ("badge-ok", "compatible")
+        (true, true) => ("badge-bad", "双向不兼容")
+        (true, false) => ("badge-bad", "向后不兼容")
+        (false, true) => ("badge-warn", "向前不兼容")
+        _ => ("badge-ok", "兼容")
       }
       let loc = match (ch.before_index, ch.after_index) {
-        (Some(i), Some(j)) if i != j => " (col \{i + 1} → \{j + 1})"
-        (Some(i), _) => " (col \{i + 1})"
-        (_, Some(j)) => " (col \{j + 1})"
+        (Some(i), Some(j)) if i != j => " (列 \{i + 1} → \{j + 1})"
+        (Some(i), _) => " (列 \{i + 1})"
+        (_, Some(j)) => " (列 \{j + 1})"
         _ => ""
       }
-      let fname = if ch.name.is_empty() { "(contract)" } else { ch.name }
+      let fname = if ch.name.is_empty() { "契约整体" } else { ch.name }
       buf.write_string(
         "<tr><td><span class=\"badge \{cls}\">\{label}</span></td><td><code>\{escape_html(ch.code)}</code></td><td><code>\{escape_html(fname)}</code>\{escape_html(loc)}</td><td><code>\{escape_html(ch.before.stringify())}</code> → <code>\{escape_html(ch.after.stringify())}</code></td></tr>",
       )

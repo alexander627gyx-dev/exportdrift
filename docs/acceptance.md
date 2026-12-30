@@ -1,6 +1,6 @@
-# ExportDrift 0.9.0 终审验收与复现
+# ExportDrift 0.9.1 终审验收与复现
 
-[GitHub Release](https://github.com/alexander627gyx-dev/exportdrift/releases/tag/v0.9.0) · [双平台 CI](https://github.com/alexander627gyx-dev/exportdrift/actions/workflows/ci.yml) · [Mooncakes 0.9.0](https://mooncakes.io/docs/alexander627gyx-dev/exportdrift@0.9.0)
+[GitHub Release](https://github.com/alexander627gyx-dev/exportdrift/releases/tag/v0.9.1) · [双平台 CI](https://github.com/alexander627gyx-dev/exportdrift/actions/workflows/ci.yml) · [Mooncakes 0.9.1](https://mooncakes.io/docs/alexander627gyx-dev/exportdrift@0.9.1)
 
 ExportDrift 在 CSV 入库前检查表头。它按契约识别别名，拒绝歧义映射，支持批量巡检、契约差异分析、流式标准化以及纯 MoonBit 离线 HTML5/SVG 可视化报告。业务字段的取值与类型仍由下游验证。
 
@@ -18,6 +18,12 @@ python3 examples/integrations/sqlite_pipeline.py _build/js/debug/build/cmd/expor
 用浏览器打开生成的 `exportdrift-demo.html` 可离线交互查看全部四类可视化视图；批量示例应跳过引号未闭合的输入，继续识别改名后的两列；SQLite 示例应导入两份合规文件，拦截一份异常文件，最终写入 2 行，金额合计 85.00。
 
 ## 1. 九项验收依据
+
+### 0.9.1 报告回归检查
+
+用下方命令生成演示页。在批量巡检页确认通过率为 2/5（40%），另列 1 处目录故障，保留范围不完整提示。在契约演进页搜索“争用”或 `alias_added`，两者都应找到同一条变更，并可展开原始诊断。零文件和 12 类变更的回归用例见 [报告测试](../report_html_test.mbt)。
+
+### 0.9.0 历史基线
 
 以下数据对应 `v0.9.0`（2026-12-30）。精确复现时请检出标签 `v0.9.0`。
 
@@ -45,7 +51,7 @@ cp examples/workflow/moon.pkg examples/workflow/main.mbt "$consumer/app/"
   set -e
   cd "$consumer"
   printf '%s\n' 'name = "review/consumer"' > moon.mod
-  moon add alexander627gyx-dev/exportdrift@0.9.0
+  moon add alexander627gyx-dev/exportdrift@0.9.1
   moon run app --target wasm-gc --release --deny-warn
   moon run app --target js --release --deny-warn
 )
@@ -93,7 +99,7 @@ node scripts/benchmark.mjs --cli _build/js/release/build/cmd/exportdrift/exportd
 # 5. Mooncakes 发布包打包、逐字节清单核对与解包重建验证
 moon info --target js
 moon package
-node scripts/check-package.mjs _build/publish/alexander627gyx-dev-exportdrift-0.9.0.zip
+node scripts/check-package.mjs _build/publish/alexander627gyx-dev-exportdrift-0.9.1.zip
 ```
 
 ---

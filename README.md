@@ -34,7 +34,9 @@ moon run --target js examples/workflow
 moon run --target wasm-gc examples/workflow
 ```
 
-### 一键打开可视化交互演练（0.9.0 新增）
+### 一键打开可视化交互演练
+
+从 0.9.1 开始，批量报告的通过率只统计已处理文件。演示中 5 个文件有 2 个通过（40%），另有 1 处目录故障，巡检范围仍不完整。契约变更页支持中文搜索，可展开查看原始诊断与迁移建议。
 
 零外部网络依赖、纯 MoonBit 实时驱动生成的离线 HTML5 + 矢量 SVG 演示页（包含表头冲突 SVG 连线图、批量巡检环形图与实时筛选、契约演进差异、标准化前后表格对照与浅色/暗色主题切换）：
 
@@ -255,7 +257,7 @@ exportdrift check <contract.json> <csv> --strict --min-matched 2 --min-match-rat
 在调用方的 MoonBit 项目根目录安装：
 
 ```sh
-moon add alexander627gyx-dev/exportdrift@0.9.0
+moon add alexander627gyx-dev/exportdrift@0.9.1
 ```
 
 在调用方的 `moon.pkg` 中导入：
@@ -440,7 +442,7 @@ ExportDrift 的定位非常明确：**专注定期 CSV 导入前的表头契约�
 
 ## 开发历程与 AI 协作透明说明
 
-项目使用 AI 编程助手辅助实现、重构与边界测试。此前各版本的开发记录和分工见 [开发历程](docs/development-history.md)。本轮可视化更新见 [0.9.0 更新日志](CHANGELOG.md)。
+项目使用 AI 编程助手辅助实现、重构与边界测试。此前各版本的开发记录和分工见 [开发历程](docs/development-history.md)。可视化更新见 [更新日志](CHANGELOG.md)。
 
 `0.9.0` 的本地验证包括 176 项 JS 测试、125 项 Wasm GC 测试和 51 项 CLI 子进程测试（另含 `examples/workflow` 双后端测试、87 项 Python `csv` Oracle 核验与 SQLite 端到端集成）。MoonBit 全仓覆盖率为 **97.02%**（3284/3385，其中 `report_html.mbt` 98.56%）。按仓库中 `.mbt`、`.mjs` 和 `.py` 文件的 LF 字节数统计，MoonBit 占 **93.35%**（44 个 `.mbt` 文件）。复现命令见 [验收对照表](docs/acceptance.md)。
 
